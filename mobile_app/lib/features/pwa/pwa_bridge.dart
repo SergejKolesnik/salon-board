@@ -24,8 +24,8 @@ class PwaBridge {
         );
         if (contact == null) return null;
         final phone = contact.phones.isEmpty ? '' : contact.phones.first.number;
-        final firstName = contact.name?.first.trim() ?? '';
-        final lastName = contact.name?.last.trim() ?? '';
+        final firstName = (contact.name?.first ?? '').trim();
+        final lastName = (contact.name?.last ?? '').trim();
         return {
           'name': [contact.displayName ?? '$firstName $lastName'.trim()],
           'tel': [phone],

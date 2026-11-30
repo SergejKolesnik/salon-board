@@ -132,10 +132,12 @@ class SyncService {
   Future<void> retryFailedChanges() async {
     final retried = await _database.retryFailedChanges();
     await _refreshQueueCounts();
-    if (retried > 0) await _database.recordSyncEvent(
-      eventType: 'retry',
-      description: 'Повторно поставлено в чергу: $retried',
-    );
+    if (retried > 0) {
+      await _database.recordSyncEvent(
+        eventType: 'retry',
+        description: 'Повторно поставлено в чергу: $retried',
+      );
+    }
     await syncNow();
   }
 
