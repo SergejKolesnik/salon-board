@@ -29,3 +29,6 @@ Thumbs.db
 # Env
 .env
 .env.local
+mobile_app/android/key.properties
+mobile_app/android/*.jks
+mobile_app/android/*.keystore

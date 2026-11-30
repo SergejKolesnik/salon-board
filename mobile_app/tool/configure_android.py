@@ -1,0 +1,161 @@
+"""Apply the small Android customizations to Flutter's generated project."""
+
+from pathlib import Path
+import os
+import re
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ANDROID = ROOT / "android"
+MANIFEST = ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"
+
+
+def add_manifest_permission(manifest: str, permission: str) -> str:
+    declaration = f'<uses-permission android:name="{permission}" />'
+    if permission not in manifest:
+        manifest = manifest.replace("<application", f"    {declaration}\n    <application", 1)
+    return manifest
+
+
+def configure_signing() -> None:
+    keystore = os.environ.get("ANDROID_KEYSTORE_PATH")
+    if not keystore:
+        return
+    key_file = ANDROID / "key.properties"
+    key_file.write_text(
+        "\n".join(
+            [
+                f"storePassword={os.environ['ANDROID_STORE_PASSWORD']}",
+                f"keyPassword={os.environ['ANDROID_KEY_PASSWORD']}",
+                f"keyAlias={os.environ['ANDROID_KEY_ALIAS']}",
+                f"storeFile={keystore}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    gradle_kts = ANDROID / "app" / "build.gradle.kts"
+    gradle = ANDROID / "app" / "build.gradle"
+    path = gradle_kts if gradle_kts.exists() else gradle
+    source = path.read_text(encoding="utf-8")
+    if path.suffix == ".kts":
+        signing = '''    val releaseProps = java.util.Properties().apply {
+        load(rootProject.file("key.properties").inputStream())
+    }
+    signingConfigs {
+        create("release") {
+            keyAlias = releaseProps["keyAlias"] as String
+            keyPassword = releaseProps["keyPassword"] as String
+            storeFile = file(releaseProps["storeFile"] as String)
+            storePassword = releaseProps["storePassword"] as String
+        }
+    }
+'''
+        if 'create("release")' not in source:
+            source = source.replace("android {", "android {\n" + signing, 1)
+        source = re.sub(
+            r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)',
+            'signingConfig = signingConfigs.getByName("release")',
+            source,
+            count=1,
+        )
+    else:
+        signing = '''    def releaseProps = new Properties()
+    releaseProps.load(rootProject.file("key.properties").newInputStream())
+    signingConfigs {
+        release {
+            keyAlias releaseProps['keyAlias']
+            keyPassword releaseProps['keyPassword']
+            storeFile file(releaseProps['storeFile'])
+            storePassword releaseProps['storePassword']
+        }
+    }
+'''
+        if "signingConfigs {" not in source:
+            source = source.replace("android {", "android {\n" + signing, 1)
+        source = re.sub(
+            r"signingConfig\s+signingConfigs\.debug",
+            "signingConfig signingConfigs.release",
+            source,
+            count=1,
+        )
+    if "signingConfigs.getByName(\"release\")" not in source and "signingConfig signingConfigs.release" not in source:
+        raise RuntimeError("Could not set the generated Android release signing configuration")
+    path.write_text(source, encoding="utf-8")
+
+
+def configure_activity() -> None:
+    candidates = list((ANDROID / "app" / "src" / "main" / "kotlin").rglob("MainActivity.kt"))
+    candidates += list((ANDROID / "app" / "src" / "main" / "java").rglob("MainActivity.kt"))
+    if len(candidates) != 1:
+        raise RuntimeError(f"Expected one generated MainActivity.kt, found {len(candidates)}")
+    path = candidates[0]
+    source = path.read_text(encoding="utf-8")
+    package_match = re.search(r"^package\s+([\w.]+)", source, re.MULTILINE)
+    if not package_match:
+        raise RuntimeError("Could not determine generated Android package name")
+    package_name = package_match.group(1)
+    path.write_text(
+        f'''package {package_name}
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterActivity() {{
+    private val updateChannel = "salon_board/updates"
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
+        super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, updateChannel)
+            .setMethodCallHandler {{ call, result ->
+                when (call.method) {{
+                    "canInstallPackages" -> result.success(
+                        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()
+                    )
+                    "openInstallPermissionSettings" -> {{
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")
+                            )
+                            startActivity(intent)
+                        }}
+                        result.success(null)
+                    }}
+                    else -> result.notImplemented()
+                }}
+            }}
+    }}
+}}
+''',
+        encoding="utf-8",
+    )
+
+
+def main() -> None:
+    manifest = MANIFEST.read_text(encoding="utf-8")
+    manifest = re.sub(
+        r'android:label="[^"]*"',
+        'android:label="Body Balance CRM"',
+        manifest,
+        count=1,
+    )
+    for permission in (
+        "android.permission.INTERNET",
+        "android.permission.READ_CONTACTS",
+        "android.permission.REQUEST_INSTALL_PACKAGES",
+    ):
+        manifest = add_manifest_permission(manifest, permission)
+    MANIFEST.write_text(manifest, encoding="utf-8")
+    configure_activity()
+    configure_signing()
+
+
+if __name__ == "__main__":
+    main()

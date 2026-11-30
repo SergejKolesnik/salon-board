@@ -2,11 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:open_filex/open_filex.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/api/api_client.dart';
 import '../../core/sync/sync_service.dart';
 import '../diagnostics/sync_diagnostics_screen.dart';
+import '../updates/mobile_update_service.dart';
 import 'pwa_bridge.dart';
 
 /// Shows the existing Body Balance PWA inside the Android application.
@@ -20,25 +23,158 @@ class PwaScreen extends StatefulWidget {
   State<PwaScreen> createState() => _PwaScreenState();
 }
 
-class _PwaScreenState extends State<PwaScreen> {
+class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
   final WebViewCookieManager _cookies = WebViewCookieManager();
+  final MobileUpdateService _updates = MobileUpdateService();
+  static const MethodChannel _updateChannel = MethodChannel('salon_board/updates');
   WebViewController? _controller;
   String? _error;
   bool _loading = true;
   bool _refreshingSession = false;
+  bool _checkingUpdate = false;
+  bool _updatePromptOpen = false;
+  bool _waitingForInstallPermission = false;
+  int? _deferredUpdateBuild;
   int _lastRenderedSyncRevision = 0;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.syncService.status.addListener(_onSyncStatusChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_checkForUpdate());
+    });
     unawaited(_open());
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.syncService.status.removeListener(_onSyncStatusChanged);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _controller != null) {
+      unawaited(_onAppResumed());
+    }
+  }
+
+  Future<void> _onAppResumed() async {
+    if (_waitingForInstallPermission) {
+      _waitingForInstallPermission = false;
+      final allowed = await _updateChannel.invokeMethod<bool>('canInstallPackages') ?? false;
+      if (!allowed) {
+        _showUpdateMessage('Дозвіл на встановлення APK не надано. Оновлення можна повторити з меню.');
+        return;
+      }
+    }
+    await _checkForUpdate();
+  }
+
+  Future<void> _checkForUpdate() async {
+    if (_checkingUpdate || !mounted) return;
+    _checkingUpdate = true;
+    try {
+      final update = await _updates.checkForUpdate();
+      if (!mounted) return;
+      if (update == null || _deferredUpdateBuild == update.buildNumber) return;
+      if (_updatePromptOpen) return;
+      _updatePromptOpen = true;
+      final shouldInstall = await showDialog<bool>(
+            context: context,
+            builder: (context) => AlertDialog(
+              title: const Text('Доступне оновлення'),
+              content: Text('Версія ${update.versionName} готова до встановлення.'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: const Text('Пізніше'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  child: const Text('Оновити'),
+                ),
+              ],
+            ),
+          ) ??
+          false;
+      _updatePromptOpen = false;
+      if (shouldInstall && mounted) await _downloadAndInstall(update);
+      if (!shouldInstall) _deferredUpdateBuild = update.buildNumber;
+    } catch (_) {
+      // Update checks must never block calendar use when the network is unavailable.
+    } finally {
+      _updatePromptOpen = false;
+      _checkingUpdate = false;
+    }
+  }
+
+  Future<void> _downloadAndInstall(MobileUpdate update) async {
+    if (!mounted) return;
+    final canInstall = await _updateChannel.invokeMethod<bool>('canInstallPackages') ?? false;
+    if (!canInstall) {
+      final openSettings = await showDialog<bool>(
+            context: context,
+            builder: (context) => AlertDialog(
+              title: const Text('Дозвіл Android'),
+              content: const Text('Дозвольте Body Balance CRM встановлювати оновлення в системних налаштуваннях.'),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Пізніше')),
+                FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Налаштування')),
+              ],
+            ),
+          ) ??
+          false;
+      if (openSettings) {
+        _waitingForInstallPermission = true;
+        await _updateChannel.invokeMethod<void>('openInstallPermissionSettings');
+      }
+      return;
+    }
+    var progressDialogOpen = true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: Row(children: [
+          CircularProgressIndicator(),
+          SizedBox(width: 20),
+          Expanded(child: Text('Завантажую оновлення…')),
+        ]),
+      ),
+    );
+    try {
+      final apkPath = await _updates.download(update);
+      if (!mounted) return;
+      Navigator.of(context, rootNavigator: true).pop();
+      progressDialogOpen = false;
+      final result = await OpenFilex.open(
+        apkPath,
+        type: 'application/vnd.android.package-archive',
+      );
+      if (result.type != ResultType.done && mounted) {
+        _showUpdateMessage('Android не відкрив встановлювач. Спробуйте ще раз з меню «Оновити APK».');
+      }
+    } catch (_) {
+      if (mounted) {
+        if (progressDialogOpen) Navigator.of(context, rootNavigator: true).maybePop();
+        _showUpdateMessage('Не вдалося завантажити оновлення. Ваші записи не змінено.');
+      }
+    }
+  }
+
+  void _showUpdateMessage(String message) {
+    if (!mounted) return;
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        content: Text(message),
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('OK'))],
+      ),
+    );
   }
 
   void _onSyncStatusChanged() {
