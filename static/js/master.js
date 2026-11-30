@@ -20,6 +20,11 @@ let scheduleStatusTimer=null;
 let mobileScrollTimer=null;
 let backgroundRefreshTimer=null;
 let hasBackgroundRefreshed=false;
+let hasLocalScheduleData=false;
+let scheduleSyncInFlight=false;
+let scheduleSyncRetryTimer=null;
+const LOCAL_SCHEDULE_CACHE_KEY="salon-board-local-schedule-v1";
+const PENDING_SCHEDULE_MUTATIONS_KEY="salon-board-pending-schedule-v1";
 const mobileDaysAutoPositioned=new Set();
 const APPT_STATUS_LABELS={
   scheduled:"\u0417\u0430\u043f\u043b\u0430\u043d\u043e\u0432\u0430\u043d\u043e",
@@ -62,6 +67,8 @@ window.salonNativeSyncStatus=async function(){
     let bar=document.getElementById("nativeSyncStatus");
     if(!bar){bar=document.createElement("div");bar.id="nativeSyncStatus";bar.style.cssText="position:fixed;z-index:55;left:10px;top:calc(env(safe-area-inset-top) + 8px);padding:6px 10px;border-radius:999px;background:#1e1e22;color:#e4e4e7;font:500 12px Inter,system-ui;pointer-events:none;opacity:.92";document.body.appendChild(bar);}
     bar.textContent=state.error?state.error:state.failedCount?"Потрібна увага: "+state.failedCount+" змін · відкрийте діагностику":state.isSyncing?"Синхронізуємо…":state.pendingCount?"Збережено на телефоні · очікує відправлення: "+state.pendingCount:state.message||"Синхронізовано";
+    const saveState=state.error?"Запис збережено на телефоні. "+state.error:state.failedCount?"Збережено на телефоні. "+state.failedCount+" змін потребують уваги.":state.isSyncing?"Збережено на телефоні. Синхронізуємо…":state.pendingCount?"Збережено на телефоні. Очікує відправлення: "+state.pendingCount:"Синхронізовано з хмарою.";
+    updateSaveConfirmationSync(saveState);
   }catch(_){ }
 };
 
@@ -80,6 +87,7 @@ function setView(n){
   loadWeek();
 }
 function changePeriod(d){shouldSmartScrollDesktop=true;periodStart=addDays(periodStart,d*viewDays);weekStart=new Date(periodStart);mobileDay=new Date(periodStart);pendingMobileScrollIso=isoDate(periodStart);loadWeek();}
+function isMobileViewport(){return window.innerWidth<=768||('ontouchstart' in window&&window.innerWidth<=1024);}
 function getMonday(d){const r=new Date(d),day=r.getDay(),diff=r.getDate()-day+(day===0?-6:1);r.setDate(diff);r.setHours(0,0,0,0);return r;}
 function isoDate(d){const y=d.getFullYear(),mo=String(d.getMonth()+1).padStart(2,"0"),dy=String(d.getDate()).padStart(2,"0");return y+"-"+mo+"-"+dy;}
 function addDays(d,n){const r=new Date(d);r.setDate(r.getDate()+n);return r;}
@@ -150,9 +158,109 @@ if(window.SalonNative){
   setInterval(function(){window.salonNativeSyncStatus();},2500);
 }
 function renderScheduleData(ap,br){
-  appointments=ap;
-  breaks=br;
+  if(window.SalonNative){appointments=ap;breaks=br;}
+  else{
+    const pending=readPendingScheduleMutations();
+    appointments=mergePendingScheduleRows(ap,pending,"appointment");
+    breaks=mergePendingScheduleRows(br,pending,"break");
+    persistLocalScheduleCache();
+  }
   renderAll();
+}
+function readPendingScheduleMutations(){
+  try{const rows=JSON.parse(localStorage.getItem(PENDING_SCHEDULE_MUTATIONS_KEY)||"[]");return Array.isArray(rows)?rows:[];}catch(error){return [];}
+}
+function writePendingScheduleMutations(rows){
+  try{localStorage.setItem(PENDING_SCHEDULE_MUTATIONS_KEY,JSON.stringify(rows));}catch(error){console.warn("Could not save pending schedule changes locally",error);}
+}
+function persistLocalScheduleCache(){
+  if(!masterId)return;
+  try{localStorage.setItem(LOCAL_SCHEDULE_CACHE_KEY,JSON.stringify({masterId:masterId,appointments:appointments,breaks:breaks,updatedAt:Date.now()}));}catch(error){console.warn("Could not cache schedule locally",error);}
+}
+function mergePendingScheduleRows(rows,pending,type){
+  const result=rows.slice();
+  pending.filter(function(item){return item.entity===type;}).forEach(function(item){
+    const localId=item.localId;
+    let index=result.findIndex(function(row){return String(row.id)===String(localId)||String(row.id)===String(item.targetId);});
+    const localRow=Object.assign({},item.localRow||{},item.body||{}, {id:localId});
+    if(index>=0)result[index]=Object.assign({},result[index],localRow);
+    else result.push(localRow);
+  });
+  return result;
+}
+function upsertLocalScheduleRow(entity,row){
+  const list=entity==="appointment"?appointments:breaks;
+  const index=list.findIndex(function(item){return String(item.id)===String(row.id);});
+  if(index>=0)list[index]=Object.assign({},list[index],row);else list.push(row);
+  persistLocalScheduleCache();
+  renderAll();
+}
+function queueScheduleMutation(entity,method,url,body,targetId){
+  const localId=targetId==null?"local-"+Date.now()+"-"+Math.random().toString(36).slice(2,8):String(targetId);
+  const current=entity==="appointment"?appointments:breaks;
+  const existing=current.find(function(row){return String(row.id)===String(targetId);});
+  const localRow=Object.assign({},existing||{},body,{id:localId});
+  const pending=readPendingScheduleMutations();
+  const queuedCreate=targetId!=null&&pending.find(function(item){return item.entity===entity&&item.localId===String(targetId)&&item.method==="POST";});
+  const prior=queuedCreate||pending.find(function(item){return item.entity===entity&&String(item.targetId)===String(targetId);});
+  const mutation={entity:entity,method:prior&&prior.method==="POST"?"POST":method,url:prior&&prior.method==="POST"?prior.url:url,body:body,targetId:targetId==null?null:String(targetId),localId:prior?prior.localId:localId,localRow:localRow,createdAt:prior?prior.createdAt:Date.now()};
+  const filtered=pending.filter(function(item){return item!==prior;});
+  filtered.push(mutation);
+  writePendingScheduleMutations(filtered);
+  upsertLocalScheduleRow(entity,localRow);
+  return mutation;
+}
+function showSaveConfirmation(isEdit){
+  let overlay=document.getElementById("saveConfirmationOverlay");
+  if(!overlay){
+    overlay=document.createElement("div");
+    overlay.id="saveConfirmationOverlay";
+    overlay.innerHTML='<section class="save-confirmation-card" role="alertdialog" aria-modal="true" aria-labelledby="saveConfirmationTitle"><h2 id="saveConfirmationTitle"></h2><p class="save-confirmation-local">Запис збережено на телефоні.</p><p class="save-confirmation-sync">Синхронізація з сервером виконується у фоні…</p><button type="button" class="save-confirmation-close">Гаразд</button></section>';
+    document.body.appendChild(overlay);
+    const style=document.createElement("style");
+    style.textContent='#saveConfirmationOverlay{position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(0,0,0,.68)}.save-confirmation-card{width:min(100%,440px);padding:26px;border:1px solid var(--border);border-radius:20px;background:var(--surface);box-shadow:0 18px 55px rgba(0,0,0,.45);color:var(--text)}.save-confirmation-card h2{margin:0 0 14px;font-size:24px}.save-confirmation-card p{margin:8px 0;color:var(--muted);line-height:1.45}.save-confirmation-card .save-confirmation-local{color:var(--accent);font-weight:700}.save-confirmation-close{width:100%;margin-top:18px;padding:13px;border:0;border-radius:12px;background:var(--accent);color:#111;font-size:17px;font-weight:700}';
+    document.head.appendChild(style);
+    overlay.querySelector(".save-confirmation-close").onclick=function(){overlay.remove();};
+    overlay.addEventListener("click",function(event){if(event.target===overlay)overlay.remove();});
+  }
+  overlay.querySelector("h2").textContent=isEdit?"Зміни збережено":"Запис збережено";
+  overlay.querySelector(".save-confirmation-sync").textContent="Синхронізація з сервером виконується у фоні…";
+}
+function updateSaveConfirmationSync(message){
+  const el=document.querySelector("#saveConfirmationOverlay .save-confirmation-sync");
+  if(el)el.textContent=message;
+}
+async function syncPendingScheduleMutations(){
+  if(window.SalonNative)return;
+  if(scheduleSyncInFlight||!navigator.onLine)return;
+  scheduleSyncInFlight=true;
+  try{
+    let pending=readPendingScheduleMutations();
+    while(pending.length){
+      const mutation=pending[0];
+      let response;
+      try{response=await fetch(mutation.url,{method:mutation.method,headers:{"Content-Type":"application/json"},body:JSON.stringify(mutation.body)});}catch(error){updateSaveConfirmationSync("Збережено на телефоні. Синхронізуємо, щойно з’явиться зв’язок.");if(navigator.onLine)retryPendingScheduleSync();return;}
+      if(!response.ok){updateSaveConfirmationSync("Збережено на телефоні. Сервер тимчасово не прийняв зміни — повторимо спробу.");if(response.status>=500||response.status===429)retryPendingScheduleSync();return;}
+      const payload=await response.json();
+      const remote=payload&&typeof payload==="object"?(payload.appointment||payload.break||payload):null;
+      const list=mutation.entity==="appointment"?appointments:breaks;
+      const index=list.findIndex(function(row){return String(row.id)===String(mutation.localId)||String(row.id)===String(mutation.targetId);});
+      if(remote&&remote.id!=null){
+        if(index>=0)list[index]=Object.assign({},list[index],remote);
+        else list.push(remote);
+      }
+      pending=pending.slice(1);
+      writePendingScheduleMutations(pending);
+      persistLocalScheduleCache();
+      renderAll();
+    }
+    if(document.getElementById("saveConfirmationOverlay"))updateSaveConfirmationSync("Синхронізацію завершено.");
+  }finally{scheduleSyncInFlight=false;}
+}
+window.addEventListener("online",syncPendingScheduleMutations);
+function retryPendingScheduleSync(){
+  if(scheduleSyncRetryTimer)clearTimeout(scheduleSyncRetryTimer);
+  scheduleSyncRetryTimer=setTimeout(function(){scheduleSyncRetryTimer=null;syncPendingScheduleMutations();},15000);
 }
 async function loadExpandedMobileSchedule(){
   const loadStart=addDays(periodStart,-1);
@@ -180,15 +288,31 @@ async function loadWeek(fresh){
   fresh=!!fresh;
   if(!fresh){showScheduleStatus("Завантаження розкладу...");startScheduleSlowTimer();}
   try{
+    let localCache=null;
+    try{localCache=JSON.parse(localStorage.getItem(LOCAL_SCHEDULE_CACHE_KEY)||"null");}catch(error){localCache=null;}
+    if(!masterId&&localCache&&localCache.masterId)masterId=localCache.masterId;
+    if(localCache&&String(localCache.masterId)===String(masterId)&&!hasLocalScheduleData){
+      appointments=mergePendingScheduleRows(localCache.appointments||[],readPendingScheduleMutations(),"appointment");
+      breaks=mergePendingScheduleRows(localCache.breaks||[],readPendingScheduleMutations(),"break");
+      hasLocalScheduleData=true;
+      clearScheduleSlowTimer();hideScheduleStatus();renderAll();
+      if(readPendingScheduleMutations().length)setTimeout(syncPendingScheduleMutations,120);
+    }
     if(!masterId){
       const me=await fetchJson("/api/me");
       if(me.master_id) masterId=me.master_id;
       else { const ms=await fetchJson("/api/masters");if(ms.length)masterId=ms[0].id; }
     }
     if(!masterId){hideScheduleStatus();return;}
+    try{localStorage.setItem("salon-board-master-id",String(masterId));}catch(error){}
     if(!window._masterName){
-      const me=await fetchJson("/api/me");
-      if(me.name){window._masterName=me.name;const b=document.getElementById("masterNameBadge");if(b)b.textContent=me.name;}
+      try{
+        const me=await fetchJson("/api/me");
+        if(me.name){window._masterName=me.name;const b=document.getElementById("masterNameBadge");if(b)b.textContent=me.name;try{localStorage.setItem("salon-board-master-name",me.name);}catch(error){}}
+      }catch(error){
+        try{window._masterName=localStorage.getItem("salon-board-master-name")||"";}catch(storageError){}
+        if(!hasLocalScheduleData)throw error;
+      }
     }
     (function(){
       const now=new Date();
@@ -197,8 +321,13 @@ async function loadWeek(fresh){
       const btn=document.getElementById("todayBtn");
       if(btn) btn.innerHTML="&#128197; "+days[now.getDay()]+", "+now.getDate()+" "+months[now.getMonth()];
     })();
-    if(!services.length){services=await fetchJson("/api/services");updateDatalist();}
-    const isMobile=window.innerWidth<=640;
+    if(!services.length){
+      try{const cachedServices=JSON.parse(localStorage.getItem("salon-board-services-v1")||"[]");if(Array.isArray(cachedServices))services=cachedServices;}catch(error){}
+      if(services.length)updateDatalist();
+      try{services=await fetchJson("/api/services");updateDatalist();try{localStorage.setItem("salon-board-services-v1",JSON.stringify(services));}catch(error){}}
+      catch(error){if(!services.length)console.warn("Using cached schedule without a refreshed service list",error);}
+    }
+    const isMobile=isMobileViewport();
     const useFastMobileLoad=isMobile&&!didInitialMobileFastLoad;
     const loadDays=useFastMobileLoad?3:(isMobile?14:viewDays);
     const loadStart=isMobile?addDays(periodStart,-1):periodStart;
@@ -206,6 +335,7 @@ async function loadWeek(fresh){
     const from=days[0],to=days[days.length-1];
     const data=await fetchScheduleRange(masterId,from,to,fresh);
     renderScheduleData(data[0],data[1]);
+    hasLocalScheduleData=true;
     clearScheduleSlowTimer();
     if(useFastMobileLoad){
       didInitialMobileFastLoad=true;
@@ -217,7 +347,7 @@ async function loadWeek(fresh){
     if(!fresh)scheduleBackgroundRefresh();
   }catch(e){
     clearScheduleSlowTimer();
-    if(fresh){hideScheduleStatus();return;}
+    if(fresh||hasLocalScheduleData){hideScheduleStatus();return;}
     showScheduleStatus("Не вдалося завантажити розклад. Спробуйте оновити.",true);
   }
 }
@@ -319,7 +449,7 @@ function renderGrid(days,today){
   }
 }
 function scrollDesktopToRelevantTime(days){
-  if(!shouldSmartScrollDesktop||window.innerWidth<=768)return;
+  if(!shouldSmartScrollDesktop||isMobileViewport())return;
   const wrap=document.querySelector(".week-wrap");
   if(!wrap)return;
   const visibleDates=days.map(d=>isoDate(d));
@@ -439,7 +569,7 @@ function toggleMobileQuickActions(){
   if(actions)actions.classList.toggle("hidden");
 }
 function autoPositionVisibleMobileDay(){
-  if(window.innerWidth>768)return;
+  if(!isMobileViewport())return;
   const cal=document.getElementById("scrollCal");
   if(!cal)return;
   const calRect=cal.getBoundingClientRect();
@@ -451,7 +581,7 @@ function autoPositionVisibleMobileDay(){
   if(closest)scrollMobileToRelevantTime(closest.dataset.date,false,false);
 }
 function scrollMobileToRelevantTime(targetIso,force,alignHorizontal){
-  if(window.innerWidth>768)return;
+  if(!isMobileViewport())return;
   if(!force&&mobileDaysAutoPositioned.has(targetIso))return;
   const cal=document.getElementById("scrollCal");
   if(!cal||!targetIso)return;
@@ -494,10 +624,51 @@ function goToday(){
   loadWeek();
 }
 function openDatePicker(){
-  const dp=document.getElementById("datePicker");
-  dp.value=isoDate(periodStart);
-  try{dp.showPicker();}catch(e){dp.click();}
+  ensureDateCalendarPicker();
+  const selected=new Date(periodStart);
+  dateCalendarMonth=new Date(selected.getFullYear(),selected.getMonth(),1);
+  document.getElementById("dateCalendarOverlay").classList.remove("hidden");
+  renderDateCalendarPicker();
 }
+function disableNativeCalendarInput(){const input=document.getElementById("datePicker");if(input){input.style.display="none";input.tabIndex=-1;input.disabled=true;}}
+let dateCalendarMonth=new Date();
+function ensureDateCalendarPicker(){
+  if(document.getElementById("dateCalendarOverlay"))return;
+  const overlay=document.createElement("div");
+  overlay.id="dateCalendarOverlay";
+  overlay.className="hidden";
+  overlay.innerHTML='<section class="date-calendar-card" role="dialog" aria-modal="true" aria-labelledby="dateCalendarTitle"><header class="date-calendar-header"><button type="button" class="date-calendar-nav" data-month="-1" aria-label="Попередній місяць">‹</button><h2 id="dateCalendarTitle"></h2><button type="button" class="date-calendar-nav" data-month="1" aria-label="Наступний місяць">›</button></header><div class="date-calendar-weekdays"><span>Пн</span><span>Вт</span><span>Ср</span><span>Чт</span><span>Пт</span><span>Сб</span><span>Нд</span></div><div class="date-calendar-days"></div><footer class="date-calendar-footer"><button type="button" class="date-calendar-today">Сьогодні</button><button type="button" class="date-calendar-close">Закрити</button></footer></section>';
+  const style=document.createElement("style");
+  style.textContent='#dateCalendarOverlay{position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(0,0,0,.68)}#dateCalendarOverlay.hidden{display:none}.date-calendar-card{width:min(100%,390px);padding:18px;border:1px solid var(--border);border-radius:18px;background:var(--surface);color:var(--text);box-shadow:0 18px 55px rgba(0,0,0,.45)}.date-calendar-header{display:grid;grid-template-columns:44px 1fr 44px;align-items:center;gap:8px;margin-bottom:16px}.date-calendar-header h2{margin:0;text-align:center;text-transform:capitalize;font-size:21px}.date-calendar-nav,.date-calendar-footer button{min-height:42px;border:1px solid var(--border);border-radius:10px;background:var(--surface2);color:var(--text);font-size:22px;cursor:pointer}.date-calendar-weekdays,.date-calendar-days{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;text-align:center}.date-calendar-weekdays{margin-bottom:6px;color:var(--muted);font-size:13px;font-weight:700}.date-calendar-weekdays span{padding:7px 0}.date-calendar-day{aspect-ratio:1;border:0;border-radius:50%;background:transparent;color:var(--text);font-size:16px;cursor:pointer}.date-calendar-day.outside{color:var(--muted);opacity:.55}.date-calendar-day.today{outline:1px solid var(--accent)}.date-calendar-day.selected{background:var(--accent);color:#111;font-weight:800}.date-calendar-footer{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}.date-calendar-footer button{font-size:15px;font-weight:700}.date-calendar-footer .date-calendar-today{border-color:var(--accent);color:var(--accent)}';
+  document.head.appendChild(style);
+  document.body.appendChild(overlay);
+  overlay.querySelectorAll("[data-month]").forEach(function(button){button.onclick=function(){dateCalendarMonth.setMonth(dateCalendarMonth.getMonth()+Number(button.dataset.month));renderDateCalendarPicker();};});
+  overlay.querySelector(".date-calendar-today").onclick=function(){closeDateCalendarPicker();goToDate(isoDate(new Date()));};
+  overlay.querySelector(".date-calendar-close").onclick=closeDateCalendarPicker;
+  overlay.addEventListener("click",function(event){if(event.target===overlay)closeDateCalendarPicker();});
+  overlay.querySelector(".date-calendar-days").onclick=function(event){const button=event.target.closest("[data-date]");if(!button)return;const date=button.dataset.date;closeDateCalendarPicker();goToDate(date);};
+  document.addEventListener("keydown",function(event){if(event.key==="Escape")closeDateCalendarPicker();});
+}
+function renderDateCalendarPicker(){
+  const overlay=document.getElementById("dateCalendarOverlay");
+  if(!overlay)return;
+  const year=dateCalendarMonth.getFullYear(),month=dateCalendarMonth.getMonth();
+  overlay.querySelector("#dateCalendarTitle").textContent=new Intl.DateTimeFormat("uk-UA",{month:"long",year:"numeric"}).format(dateCalendarMonth);
+  const first=new Date(year,month,1);
+  const offset=(first.getDay()+6)%7;
+  const start=new Date(year,month,1-offset);
+  const selected=isoDate(periodStart),today=isoDate(new Date());
+  overlay.querySelector(".date-calendar-days").innerHTML=Array.from({length:42},function(_,index){
+    const date=new Date(start);date.setDate(start.getDate()+index);
+    const iso=isoDate(date);
+    const classes=["date-calendar-day"];
+    if(date.getMonth()!==month)classes.push("outside");
+    if(iso===today)classes.push("today");
+    if(iso===selected)classes.push("selected");
+    return '<button type="button" class="'+classes.join(" ")+'" data-date="'+iso+'" aria-label="'+iso+'">'+date.getDate()+'</button>';
+  }).join("");
+}
+function closeDateCalendarPicker(){const overlay=document.getElementById("dateCalendarOverlay");if(overlay)overlay.classList.add("hidden");}
 function goToDate(iso){
   if(!iso)return;
   shouldSmartScrollDesktop=true;
@@ -623,7 +794,7 @@ function openAddModal(date,time){
   document.getElementById("modalOverlay").classList.remove("hidden");
   // Auto-focus makes mobile browsers scroll a fixed dialog beneath the status
   // bar and opens the client picker immediately. Let the user tap the field.
-  if(!window.matchMedia("(max-width: 640px)").matches){
+  if(!isMobileViewport()){
     setTimeout(()=>document.getElementById("fClient").focus(),100);
   }
 }
@@ -660,6 +831,7 @@ if(!selectedServiceIds.length){const legacy=services.find(function(s){return s.n
 renderServicePicker();
 document.getElementById("fDate").value=a.appt_date;
 document.getElementById("fTime").value=a.start_time;
+buildTimeGrid();updateTimeBtns();
 document.getElementById("fDuration").value=a.duration_min;
 document.getElementById("fNotes").value=a.notes||"";
 var fs=document.getElementById("fStatus");if(fs)fs.value=statusValue(a.status);
@@ -752,63 +924,52 @@ async function saveAppt(){
   if(eventType==="break"){
     const start=document.getElementById("fTime").value.slice(0,5);
     const body={master_id:masterId,break_date:document.getElementById("fDate").value,start_time:start,end_time:breakEndTime(start,document.getElementById("fDuration").value),label:(document.getElementById("fBreakLabel")||{value:""}).value.trim()||"Зайнято"};
-    let savedBreak;
+    const url=editingBreakId?`/api/breaks/${editingBreakId}`:"/api/breaks";
+    const wasEdit=editingBreakId!=null;
     if(window.SalonNative){
       const existing=editingBreakId?breaks.find(x=>String(x.id)===String(editingBreakId)):null;
-      savedBreak=await nativeCall("saveBreak",{body,existing});
-    }else{
-      const url=editingBreakId?`/api/breaks/${editingBreakId}`:"/api/breaks";
-      const res=await fetch(url,{method:editingBreakId?"PUT":"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-      if(!res.ok){const e=await res.json();alert(e.detail||"Помилка");return;}
-      const saved=await res.json();
-      savedBreak=saved&&typeof saved==="object"?(saved.break||saved):null;
-    }
-    if(savedBreak&&savedBreak.id!=null){
-      const index=breaks.findIndex(x=>String(x.id)===String(savedBreak.id));
-      if(index>=0)breaks[index]={...breaks[index],...savedBreak};
-      else breaks.push(savedBreak);
-      renderAll();
-    }
-    closeModal();showToast(window.SalonNative?"Збережено на телефоні":(editingBreakId?"Оновлено":"Збережено"));
+      const savedBreak=await nativeCall("saveBreak",{body,existing});
+      if(savedBreak&&savedBreak.id!=null){
+        const index=breaks.findIndex(x=>String(x.id)===String(savedBreak.id));
+        if(index>=0)breaks[index]={...breaks[index],...savedBreak};else breaks.push(savedBreak);
+      }
+    }else queueScheduleMutation("break",wasEdit?"PUT":"POST",url,body,editingBreakId);
+    closeModal();showSaveConfirmation(wasEdit);
     mobileDay=new Date(body.break_date+"T12:00:00");
-    if(window.innerWidth<=768){
+    if(isMobileViewport()){
       periodStart=new Date(body.break_date+"T12:00:00");
       weekStart=new Date(periodStart);
       pendingMobileScrollIso=body.break_date;
     }
+    renderAll();
     shouldSmartScrollDesktop=false;
-    loadWeek();
+    if(!window.SalonNative)setTimeout(syncPendingScheduleMutations,80);
     return;
   }
   const body={master_id:masterId,client_name:document.getElementById("fClient").value.trim(),phone:(document.getElementById("fPhone")||{value:""}).value.trim(),service:selectedServiceIds.map(function(id){var service=services.find(function(item){return Number(item.id)===Number(id);});return service?service.name:"";}).filter(Boolean).join(" + ")||document.getElementById("fService").value.trim(),appt_date:document.getElementById("fDate").value,start_time:document.getElementById("fTime").value.slice(0,5),duration_min:parseInt(document.getElementById("fDuration").value),notes:document.getElementById("fNotes").value.trim(),client_id:selectedClientId||null,status:(document.getElementById("fStatus")||{value:"scheduled"}).value||"scheduled"};
   body.service_ids=selectedServiceIds.slice();
   if(!body.client_name||!body.service){alert("Вкажіть ім\u0027я клієнта та хоча б одну процедуру");return;}
-  let savedAppointment;
   if(window.SalonNative){
     const existing=editingId?appointments.find(x=>String(x.id)===String(editingId)):null;
-    savedAppointment=await nativeCall("saveAppointment",{body,existing});
+    const savedAppointment=await nativeCall("saveAppointment",{body,existing});
+    if(savedAppointment&&savedAppointment.id!=null){
+      const index=appointments.findIndex(x=>String(x.id)===String(savedAppointment.id));
+      if(index>=0)appointments[index]={...appointments[index],...savedAppointment};else appointments.push(savedAppointment);
+    }
   }else{
     const url=editingId?`/api/appointments/${editingId}`:"/api/appointments";
-    const res=await fetch(url,{method:editingId?"PUT":"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-    if(!res.ok){const e=await res.json();alert(e.detail||"Помилка");return;}
-    const saved=await res.json();
-    savedAppointment=saved&&typeof saved==="object"?(saved.appointment||saved):null;
+    queueScheduleMutation("appointment",editingId?"PUT":"POST",url,body,editingId);
   }
-  if(savedAppointment&&savedAppointment.id!=null){
-    const index=appointments.findIndex(x=>String(x.id)===String(savedAppointment.id));
-    if(index>=0)appointments[index]={...appointments[index],...savedAppointment};
-    else appointments.push(savedAppointment);
-    renderAll();
-  }
-  closeModal();showToast(window.SalonNative?"Збережено на телефоні":(editingId?"Оновлено":"Збережено"));
+  closeModal();showSaveConfirmation(editingId!=null);
   mobileDay=new Date(body.appt_date+"T12:00:00");
-  if(window.innerWidth<=768){
+  if(isMobileViewport()){
     periodStart=new Date(body.appt_date+"T12:00:00");
     weekStart=new Date(periodStart);
     pendingMobileScrollIso=body.appt_date;
   }
+  renderAll();
   shouldSmartScrollDesktop=false;
-  loadWeek();
+  if(!window.SalonNative)setTimeout(syncPendingScheduleMutations,80);
   }catch(error){
     const message=error&&error.message?error.message:"Не вдалося зберегти запис";
     if(window.SalonNative)showToast(message);
@@ -846,7 +1007,7 @@ async function deleteBreak(id){
 function showToast(msg){const t=document.getElementById("toast");t.textContent=msg;t.classList.add("show");setTimeout(()=>t.classList.remove("show"),2500);}
 // Force mobile layout check
 function applyLayout(){
-  const isMobile=window.innerWidth<=768||('ontouchstart' in window&&window.innerWidth<=1024);
+  const isMobile=isMobileViewport();
   document.querySelector(".content").style.display=isMobile?"none":"";
   document.querySelector(".mobile-wrap").style.display=isMobile?"flex":"none";
 }
@@ -859,7 +1020,10 @@ window.addEventListener("resize",applyLayout);
 function buildTimeGrid(){
   var grid=document.getElementById("timeGrid");
   if(!grid)return;
-  var times=["09:00","09:30","10:00","10:30","11:00","11:30","12:00","12:30","13:00","13:30","14:00","14:30","15:00","15:30","16:00","16:30","17:00","17:30","18:00"];
+  var times=[];
+  for(var minutes=9*60;minutes<=18*60;minutes+=15){
+    times.push(String(Math.floor(minutes/60)).padStart(2,"0")+":"+String(minutes%60).padStart(2,"0"));
+  }
   grid.innerHTML=times.map(function(t){return '<button type="button" class="time-btn" onclick="selectTime(\'' + t + '\')">'+t+'</button>';}).join("");
 }
 function selectTime(t){
@@ -889,6 +1053,7 @@ safeClick("detailEditBtn",function(){
   renderServicePicker();
   document.getElementById("fDate").value=a.appt_date;
   document.getElementById("fTime").value=a.start_time;
+  buildTimeGrid();updateTimeBtns();
   document.getElementById("fDuration").value=a.duration_min;
   document.getElementById("fNotes").value=a.notes||"";
   var fs=document.getElementById("fStatus");if(fs)fs.value=statusValue(a.status);
@@ -1125,7 +1290,7 @@ function openNewClientModal(){
   };
   Object.keys(values).forEach(function(id){const el=document.getElementById(id);if(el)el.value=values[id];});
   document.getElementById("newClientOverlay").classList.remove("hidden");
-  if(window.innerWidth>640){
+  if(!isMobileViewport()){
     setTimeout(function(){const first=document.getElementById("cc_new_first_name");if(first)first.focus();},50);
   }
 }
@@ -1334,7 +1499,7 @@ function ensureAboutAppUi(){
   dialog.innerHTML=`<section class="about-app-card" role="dialog" aria-modal="true" aria-labelledby="aboutAppTitle">
     <h2 id="aboutAppTitle">Про програму</h2>
     <p>Salon Board — робочий розклад і записи Body Balance.</p>
-    <p class="about-app-version">Android-версія 0.3.1+5</p>
+    <p class="about-app-version">Android-версія 0.3.1+6</p>
     <p>Дані зберігаються на пристрої для швидкого запуску та оновлюються з інтернету у фоні.</p>
     <button class="about-app-close" type="button">Гаразд</button>
   </section>`;
@@ -1354,13 +1519,33 @@ function applyBrandAssets(){
   logo.alt="Body Balance";
   logo.classList.add("brand-wordmark");
 }
+function prepareWebViewTimeInput(){
+  if(!window.SalonContacts)return;
+  const input=document.getElementById("fTime");
+  if(!input)return;
+  input.type="text";
+  input.readOnly=true;
+  input.inputMode="none";
+  input.setAttribute("aria-label","Оберіть час зі списку нижче");
+  input.title="Оберіть один із доступних часів у списку нижче";
+}
 applyBrandAssets();
+disableNativeCalendarInput();
+prepareWebViewTimeInput();
 ensureAboutAppUi();
 ensureClientsDirectoryUi();
 if("serviceWorker" in navigator){
   window.addEventListener("load",function(){
     navigator.serviceWorker.register("/static/sw.js",{scope:"/"}).catch(function(){});
   });
+}
+// On phones, begin the horizontally scrolling calendar at today's date. The
+// desktop week view continues to start on Monday.
+if(isMobileViewport()){
+  periodStart=new Date();
+  periodStart.setHours(0,0,0,0);
+  mobileDay=new Date(periodStart);
+  pendingMobileScrollIso=isoDate(periodStart);
 }
 loadWeek();
 // ─── CRM Stage 3: client autocomplete ─────────────────────────────────────
