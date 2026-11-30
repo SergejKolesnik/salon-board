@@ -48,6 +48,7 @@ void main() {
         DateTime(2026, 11, 6), DateTime(2026, 11, 6));
     expect(local.appointments.single.clientName, 'Олена Клієнтка');
     expect(local.appointments.single.isPending, isTrue);
+    expect((await database.recentSyncEvents()).single['event_type'], 'saved_local');
 
     await database.applyPushResult({
       'mappings': {
@@ -70,6 +71,8 @@ void main() {
         DateTime(2026, 11, 6), DateTime(2026, 11, 6));
     expect(synced.appointments.single.serverId, 42);
     expect(synced.appointments.single.isPending, isFalse);
+    expect((await database.recentSyncEvents(limit: 2))
+        .map((event) => event['event_type']), contains('synced'));
   });
 
   test('keeps a local edit when bootstrap contains the older server row',
@@ -121,9 +124,7 @@ void main() {
     expect(await database.pendingCount(), 1);
   });
 
-  test(
-      'records server push failures for the user and excludes them from automatic retries',
-      () async {
+  test('records rejected changes and supports an explicit retry', () async {
     final saved = await database.saveAppointment(
       localId: null,
       serverId: null,
@@ -159,6 +160,60 @@ void main() {
         DateTime(2026, 11, 6), DateTime(2026, 11, 6));
     expect(
         local.appointments.single.syncError, 'Цей час вже зайнятий у майстра');
+    expect(await database.retryFailedChanges(), 1);
+    expect(await database.failedCount(), 0);
+    expect((await database.pendingChanges()).single['local_id'], saved.localId);
+  });
+
+  test('does not retry unresolved remote conflicts automatically', () async {
+    final saved = await database.saveAppointment(
+      localId: null,
+      serverId: null,
+      masterId: 7,
+      clientName: 'Конфлікт версій',
+      phone: '',
+      service: 'Чистка',
+      serviceIds: const [],
+      clientId: null,
+      date: '2026-11-06',
+      startTime: '11:00',
+      durationMin: 60,
+      notes: '',
+      status: 'scheduled',
+      baseVersion: null,
+    );
+    await database.applyPushResult({
+      'mappings': {'appointments': [], 'breaks': [], 'clients': []},
+      'errors': [
+        {
+          'type': 'appointment',
+          'local_id': saved.localId,
+          'detail': 'Запис змінено на іншому пристрої',
+        },
+      ],
+    });
+    await database.applyPull({
+      'server_time': '2026-11-06T10:00:00Z',
+      'changes': {
+        'appointments': [
+          {
+            'id': 42,
+            'uuid': saved.localId,
+            'master_id': 7,
+            'client_name': 'Серверна версія',
+            'service': 'Чистка',
+            'appt_date': '2026-11-06',
+            'start_time': '11:00',
+            'duration_min': 60,
+            'status': 'scheduled',
+            'version': 2,
+            'last_mutation_id': 'remote-change',
+          },
+        ],
+      },
+    });
+    expect(await database.retryFailedChanges(), 0);
+    expect(await database.pendingChanges(), isEmpty);
   });
 
   test('migrates the read-only v1 cache without losing cached appointments',

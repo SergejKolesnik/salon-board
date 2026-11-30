@@ -19,5 +19,9 @@ if ($manifest -notmatch 'android\.permission\.INTERNET') {
     $manifest = $manifest.Replace('<application', "<uses-permission android:name=`"android.permission.INTERNET`" />`n    <application")
 }
 
+if ($manifest -notmatch 'android\.permission\.READ_CONTACTS') {
+    $manifest = $manifest.Replace('<application', "<uses-permission android:name=`"android.permission.READ_CONTACTS`" />`n    <application")
+}
+
 Set-Content -LiteralPath $manifestPath -Value $manifest -Encoding UTF8
 Write-Host "Android app label set to '$AppName'; Internet permission enabled."

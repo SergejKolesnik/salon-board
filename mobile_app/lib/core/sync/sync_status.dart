@@ -7,6 +7,7 @@ class SyncStatus {
     this.message,
     this.pendingCount = 0,
     this.failedCount = 0,
+    this.syncRevision = 0,
   });
 
   final bool isOnline;
@@ -16,6 +17,8 @@ class SyncStatus {
   final String? message;
   final int pendingCount;
   final int failedCount;
+  /// Increments after every completed pull, even when server timestamps match.
+  final int syncRevision;
 
   SyncStatus copyWith({
     bool? isOnline,
@@ -25,6 +28,7 @@ class SyncStatus {
     String? message,
     int? pendingCount,
     int? failedCount,
+    int? syncRevision,
     bool clearError = false,
     bool clearMessage = false,
     bool clearLastSyncAt = false,
@@ -37,6 +41,7 @@ class SyncStatus {
       message: clearMessage ? null : message ?? this.message,
       pendingCount: pendingCount ?? this.pendingCount,
       failedCount: failedCount ?? this.failedCount,
+      syncRevision: syncRevision ?? this.syncRevision,
     );
   }
 }

@@ -41,6 +41,37 @@ const APPT_STATUS_CLASSES={
   no_show:"status-no-show"
 };
 
+let nativeRequestId=0;
+const nativeRequests=new Map();
+function nativeCall(action,data){
+  return new Promise(function(resolve,reject){
+    const id=++nativeRequestId;
+    const timeout=action==="syncNow"?130000:15000;
+    const timer=setTimeout(function(){nativeRequests.delete(id);reject(new Error("Телефон не відповів. Перевірте збереження та повторіть дію."));},timeout);
+    nativeRequests.set(id,{resolve:function(value){clearTimeout(timer);resolve(value);},reject:function(error){clearTimeout(timer);reject(error);}});
+    try{window.SalonNative.postMessage(JSON.stringify({id,action,data:data||{}}));}
+    catch(error){clearTimeout(timer);nativeRequests.delete(id);reject(error);}
+  });
+}
+window.salonNativeResolve=function(reply){
+  const pending=nativeRequests.get(reply.id);
+  if(!pending)return;
+  nativeRequests.delete(reply.id);
+  if(reply.error)pending.reject(new Error(reply.error));
+  else pending.resolve(reply.result);
+};
+window.salonNativeRefresh=function(){loadWeek(true);};
+window.salonNativeSyncStatus=async function(){
+  try{
+    const state=await nativeCall("syncStatus",{});
+    let bar=document.getElementById("nativeSyncStatus");
+    if(!bar){bar=document.createElement("div");bar.id="nativeSyncStatus";bar.style.cssText="position:fixed;z-index:55;left:10px;top:calc(env(safe-area-inset-top) + 8px);padding:6px 10px;border-radius:999px;background:#1e1e22;color:#e4e4e7;font:500 12px Inter,system-ui;pointer-events:none;opacity:.92";document.body.appendChild(bar);}
+    bar.textContent=state.error?state.error:state.failedCount?"Потрібна увага: "+state.failedCount+" змін · відкрийте діагностику":state.isSyncing?"Синхронізуємо…":state.pendingCount?"Збережено на телефоні · очікує відправлення: "+state.pendingCount:state.message||"Синхронізовано";
+    const saveState=state.error?"Запис збережено на телефоні. "+state.error:state.failedCount?"Збережено на телефоні. "+state.failedCount+" змін потребують уваги.":state.isSyncing?"Збережено на телефоні. Синхронізуємо…":state.pendingCount?"Збережено на телефоні. Очікує відправлення: "+state.pendingCount:"Синхронізовано з хмарою.";
+    updateSaveConfirmationSync(saveState);
+  }catch(_){ }
+};
+
 function setView(n){
   shouldSmartScrollDesktop=true;
   viewDays=n;
@@ -99,22 +130,41 @@ function clearScheduleSlowTimer(){
   if(scheduleStatusTimer){clearTimeout(scheduleStatusTimer);scheduleStatusTimer=null;}
 }
 function fetchJson(url,fresh){
+  if(window.SalonNative){
+    if(url==="/api/me")return nativeCall("me");
+    if(url==="/api/masters")return nativeCall("masters");
+    if(url==="/api/services")return nativeCall("services");
+    if(url==="/api/clients")return nativeCall("clients");
+    if(url.startsWith("/api/clients/search?"))return nativeCall("clients",{query:new URLSearchParams(url.split("?")[1]).get("q")||""});
+  }
   return fetch(url,{cache:fresh?"no-store":"default"}).then(function(r){
     if(!r.ok)throw new Error("fetch failed");
     return r.json();
   });
 }
 async function fetchScheduleRange(masterId,from,to,fresh){
+  if(window.SalonNative){
+    const local=await nativeCall("schedule",{master_id:masterId,from,to});
+    return [local.appointments,local.breaks];
+  }
   return Promise.all([
     fetchJson(`/api/appointments/range?master_id=${masterId}&from_date=${from}&to_date=${to}`,fresh),
     fetchJson(`/api/breaks/range?master_id=${masterId}&from_date=${from}&to_date=${to}`,fresh),
   ]);
 }
+if(window.SalonNative){
+  window.addEventListener("online",function(){nativeCall("syncNow",{}).catch(function(){});});
+  setTimeout(function(){nativeCall("syncNow",{}).catch(function(){});},0);
+  setInterval(function(){window.salonNativeSyncStatus();},2500);
+}
 function renderScheduleData(ap,br){
-  const pending=readPendingScheduleMutations();
-  appointments=mergePendingScheduleRows(ap,pending,"appointment");
-  breaks=mergePendingScheduleRows(br,pending,"break");
-  persistLocalScheduleCache();
+  if(window.SalonNative){appointments=ap;breaks=br;}
+  else{
+    const pending=readPendingScheduleMutations();
+    appointments=mergePendingScheduleRows(ap,pending,"appointment");
+    breaks=mergePendingScheduleRows(br,pending,"break");
+    persistLocalScheduleCache();
+  }
   renderAll();
 }
 function readPendingScheduleMutations(){
@@ -181,6 +231,7 @@ function updateSaveConfirmationSync(message){
   if(el)el.textContent=message;
 }
 async function syncPendingScheduleMutations(){
+  if(window.SalonNative)return;
   if(scheduleSyncInFlight||!navigator.onLine)return;
   scheduleSyncInFlight=true;
   try{
@@ -760,7 +811,12 @@ document.getElementById("detailBody").innerHTML=
 +'<div class="detail-row"><span class="dl">\u0414\u0430\u0442\u0430</span><span class="dv">'+fmtDate(a.appt_date)+'</span></div>'
 +'<div class="detail-row"><span class="dl">\u0427\u0430\u0441</span><span class="dv">'+a.start_time+', '+a.duration_min+' \u0445\u0432</span></div>'
 +(a.notes?'<div class="detail-row"><span class="dl">\u041d\u043e\u0442\u0430\u0442\u043a\u0438</span><span class="dv">'+a.notes+'</span></div>':'');
+if(a.has_server_conflict){
+  const warning=document.createElement("div");warning.className="detail-row";warning.style.color="#f0a3a3";warning.textContent="Конфлікт синхронізації: "+(a.sync_error||"запис змінено на іншому пристрої");document.getElementById("detailBody").appendChild(warning);
+  document.getElementById("detailEditBtn").textContent="Вирішити конфлікт";
+}
 document.getElementById("detailEditBtn").onclick=function(){
+if(a.has_server_conflict){resolveNativeConflict("appointments",a);return;}
 editingId=a.id;
 editingBreakId=null;
 ensureEventTypeUi();
@@ -837,15 +893,25 @@ document.getElementById("detailBody").innerHTML=
 const clientBlock=document.getElementById("detailClientBlock");if(clientBlock){clientBlock.innerHTML="";clientBlock.style.display="none";}
 const editBtn=document.getElementById("detailEditBtn");
 if(editBtn){
-  editBtn.textContent="Видалити";
+  editBtn.textContent=b.has_server_conflict?"Вирішити конфлікт":"Видалити";
   editBtn.classList.remove("btn-primary");
   editBtn.classList.add("btn-danger");
-  editBtn.onclick=function(){deleteBreak(b.id);};
+  editBtn.onclick=function(){if(b.has_server_conflict)resolveNativeConflict("breaks",b);else deleteBreak(b.id);};
 }
+if(b.has_server_conflict){const warning=document.createElement("div");warning.className="detail-row";warning.style.color="#f0a3a3";warning.textContent="Конфлікт синхронізації: "+(b.sync_error||"блокування змінено на іншому пристрої");document.getElementById("detailBody").appendChild(warning);}
 document.getElementById("detailOverlay").classList.remove("hidden");
 }
 
 function closeDetail(){document.getElementById("detailOverlay").classList.add("hidden");}
+async function resolveNativeConflict(entityType,item){
+  const keepLocal=confirm("Запис змінено на іншому пристрої. Натисніть OK, щоб залишити версію з телефона, або Скасувати — щоб взяти версію з хмари.");
+  try{
+    await nativeCall("resolveConflict",{entity_type:entityType,local_id:item.local_id||item.uuid,choice:keepLocal?"local":"server"});
+    closeDetail();
+    showToast(keepLocal?"Залишили версію з телефона":"Оновили запис із хмари");
+    await loadWeek(true);
+  }catch(error){showToast(error&&error.message?error.message:"Не вдалося вирішити конфлікт");}
+}
 document.getElementById("modalOverlay").addEventListener("click",e=>{if(e.target===e.currentTarget)closeModal();});
 document.getElementById("detailOverlay").addEventListener("click",e=>{if(e.target===e.currentTarget)closeDetail();});
 async function saveAppt(){
@@ -860,7 +926,14 @@ async function saveAppt(){
     const body={master_id:masterId,break_date:document.getElementById("fDate").value,start_time:start,end_time:breakEndTime(start,document.getElementById("fDuration").value),label:(document.getElementById("fBreakLabel")||{value:""}).value.trim()||"Зайнято"};
     const url=editingBreakId?`/api/breaks/${editingBreakId}`:"/api/breaks";
     const wasEdit=editingBreakId!=null;
-    queueScheduleMutation("break",wasEdit?"PUT":"POST",url,body,editingBreakId);
+    if(window.SalonNative){
+      const existing=editingBreakId?breaks.find(x=>String(x.id)===String(editingBreakId)):null;
+      const savedBreak=await nativeCall("saveBreak",{body,existing});
+      if(savedBreak&&savedBreak.id!=null){
+        const index=breaks.findIndex(x=>String(x.id)===String(savedBreak.id));
+        if(index>=0)breaks[index]={...breaks[index],...savedBreak};else breaks.push(savedBreak);
+      }
+    }else queueScheduleMutation("break",wasEdit?"PUT":"POST",url,body,editingBreakId);
     closeModal();showSaveConfirmation(wasEdit);
     mobileDay=new Date(body.break_date+"T12:00:00");
     if(isMobileViewport()){
@@ -870,16 +943,24 @@ async function saveAppt(){
     }
     renderAll();
     shouldSmartScrollDesktop=false;
-    setTimeout(syncPendingScheduleMutations,80);
+    if(!window.SalonNative)setTimeout(syncPendingScheduleMutations,80);
     return;
   }
   const body={master_id:masterId,client_name:document.getElementById("fClient").value.trim(),phone:(document.getElementById("fPhone")||{value:""}).value.trim(),service:selectedServiceIds.map(function(id){var service=services.find(function(item){return Number(item.id)===Number(id);});return service?service.name:"";}).filter(Boolean).join(" + ")||document.getElementById("fService").value.trim(),appt_date:document.getElementById("fDate").value,start_time:document.getElementById("fTime").value.slice(0,5),duration_min:parseInt(document.getElementById("fDuration").value),notes:document.getElementById("fNotes").value.trim(),client_id:selectedClientId||null,status:(document.getElementById("fStatus")||{value:"scheduled"}).value||"scheduled"};
   body.service_ids=selectedServiceIds.slice();
   if(!body.client_name||!body.service){alert("Вкажіть ім\u0027я клієнта та хоча б одну процедуру");return;}
-  const url=editingId?`/api/appointments/${editingId}`:"/api/appointments";
-  const wasEdit=editingId!=null;
-  queueScheduleMutation("appointment",wasEdit?"PUT":"POST",url,body,editingId);
-  closeModal();showSaveConfirmation(wasEdit);
+  if(window.SalonNative){
+    const existing=editingId?appointments.find(x=>String(x.id)===String(editingId)):null;
+    const savedAppointment=await nativeCall("saveAppointment",{body,existing});
+    if(savedAppointment&&savedAppointment.id!=null){
+      const index=appointments.findIndex(x=>String(x.id)===String(savedAppointment.id));
+      if(index>=0)appointments[index]={...appointments[index],...savedAppointment};else appointments.push(savedAppointment);
+    }
+  }else{
+    const url=editingId?`/api/appointments/${editingId}`:"/api/appointments";
+    queueScheduleMutation("appointment",editingId?"PUT":"POST",url,body,editingId);
+  }
+  closeModal();showSaveConfirmation(editingId!=null);
   mobileDay=new Date(body.appt_date+"T12:00:00");
   if(isMobileViewport()){
     periodStart=new Date(body.appt_date+"T12:00:00");
@@ -888,7 +969,11 @@ async function saveAppt(){
   }
   renderAll();
   shouldSmartScrollDesktop=false;
-  setTimeout(syncPendingScheduleMutations,80);
+  if(!window.SalonNative)setTimeout(syncPendingScheduleMutations,80);
+  }catch(error){
+    const message=error&&error.message?error.message:"Не вдалося зберегти запис";
+    if(window.SalonNative)showToast(message);
+    else alert(message);
   }finally{
     saveInFlight=false;
     if(saveButton){saveButton.disabled=false;saveButton.removeAttribute("aria-busy");}
@@ -896,15 +981,25 @@ async function saveAppt(){
 }
 async function deleteAppt(){
   if(!editingId||!confirm("Видалити запис?"))return;
-  await fetch(`/api/appointments/${editingId}`,{method:"DELETE"});
+  if(window.SalonNative){
+    const existing=appointments.find(x=>String(x.id)===String(editingId));
+    if(!existing)return;
+    await nativeCall("deleteAppointment",{existing});
+  }else await fetch(`/api/appointments/${editingId}`,{method:"DELETE"});
   shouldSmartScrollDesktop=false;
   closeModal();showToast("Видалено");await loadWeek();
 }
 async function deleteBreak(id){
   const breakId=id||editingBreakId;
   if(!breakId||!confirm("Видалити блокування?"))return;
-  const res=await fetch(`/api/breaks/${breakId}`,{method:"DELETE"});
-  if(!res.ok){const e=await res.json();alert(e.detail||"Помилка");return;}
+  if(window.SalonNative){
+    const existing=breaks.find(x=>String(x.id)===String(breakId));
+    if(!existing)return;
+    await nativeCall("deleteBreak",{existing});
+  }else{
+    const res=await fetch(`/api/breaks/${breakId}`,{method:"DELETE"});
+    if(!res.ok){const e=await res.json();alert(e.detail||"Помилка");return;}
+  }
   editingBreakId=null;
   shouldSmartScrollDesktop=false;
   closeDetail();closeModal();showToast("Видалено");await loadWeek();
@@ -1059,14 +1154,9 @@ function firstContactValue(value){
   return Array.isArray(value)?String(value[0]||"").trim():String(value||"").trim();
 }
 async function requestPhoneContact(){
-  if(window.SalonContacts&&typeof window.SalonContacts.postMessage==="function"){
-    return new Promise(function(resolve){
-      const eventName="salon-contact-selected";
-      const onSelected=function(event){window.removeEventListener(eventName,onSelected);const contact=event.detail||null;if(contact&&contact.error){alert("Не вдалося відкрити контакти телефону");resolve(null);}else resolve(contact);};
-      window.addEventListener(eventName,onSelected,{once:true});
-      try{window.SalonContacts.postMessage("pickPhoneContact");}
-      catch(error){window.removeEventListener(eventName,onSelected);resolve(null);}
-    });
+  if(window.SalonNative){
+    try{return await nativeCall("pickContact",{});}
+    catch(error){alert(error&&error.message?error.message:"Не вдалося відкрити контакти телефону");return null;}
   }
   if(!contactPickerSupported()){
     alert("Телефонна книга недоступна в цьому браузері. Відкрийте сайт salon-board.onrender.com у Google Chrome на Android.");
@@ -1130,6 +1220,11 @@ async function pickAppointmentContact(){
   if(!values.firstName){
     selectedClientId=null;
     alert("У контакті немає імені. Вкажіть ім'я, щоб додати клієнта до бази.");
+    return;
+  }
+  if(window.SalonNative){
+    selectedClientId=null;
+    showToast("Контакт додано до запису. Клієнта збережемо разом із ним");
     return;
   }
   const button=document.getElementById("appointmentContactBtn");
@@ -1682,6 +1777,7 @@ function ensureMasterMenuUi(){
   overlay.className="master-menu-overlay hidden";
   overlay.innerHTML='<section class="master-menu-sheet" role="dialog" aria-modal="true" aria-label="Меню майстра"><p class="master-menu-title">Меню</p><button class="master-menu-item" data-action="clients"><span>👥</span>Клієнти</button><button class="master-menu-item" data-action="services"><span>⚙</span>Послуги</button><button class="master-menu-item" data-action="body"><span>⚖</span>Вимірювання</button><button class="master-menu-item" data-action="about"><span>ⓘ</span>Про програму</button><button class="master-menu-item" data-action="refresh"><span>↻</span>Оновити застосунок</button></section>';
   document.body.appendChild(overlay);
+  if(window.SalonNative){const diagnostics=document.createElement("button");diagnostics.className="master-menu-item";diagnostics.dataset.action="diagnostics";diagnostics.textContent="♡ Діагностика синхронізації";overlay.querySelector(".master-menu-sheet").appendChild(diagnostics);}
   function close(){overlay.classList.add("hidden");}
   toggle.onclick=function(){overlay.classList.remove("hidden");};
   overlay.addEventListener("click",function(event){if(event.target===overlay)close();});
@@ -1690,6 +1786,8 @@ function ensureMasterMenuUi(){
   overlay.querySelector('[data-action="body"]').onclick=function(){window.location.href="/body";};
   overlay.querySelector('[data-action="about"]').onclick=function(){close();openAboutApp();};
   overlay.querySelector('[data-action="refresh"]').onclick=function(){close();refreshMasterApp();};
+  const diagnostics=overlay.querySelector('[data-action="diagnostics"]');
+  if(diagnostics)diagnostics.onclick=function(){close();nativeCall("showDiagnostics",{}).catch(function(error){showToast(error.message||"Не вдалося відкрити діагностику");});};
 }
 async function refreshMasterApp(){
   showToast("Перевіряю оновлення…");

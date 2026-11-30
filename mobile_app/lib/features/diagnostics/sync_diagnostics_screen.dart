@@ -22,6 +22,8 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
   int _breaksCount = 0;
   int _pendingCount = 0;
   int _failedCount = 0;
+  List<Map<String, Object?>> _failedChanges = const [];
+  List<Map<String, Object?>> _recentEvents = const [];
 
   @override
   void initState() {
@@ -79,6 +81,49 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
                   label: 'Помилок синхронізації', value: '$_failedCount'),
               if (status.error != null)
                 _DiagnosticTile(label: 'Остання помилка', value: status.error!),
+              if (_failedChanges.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text('Зміни, що потребують уваги',
+                    style: Theme.of(context).textTheme.titleMedium),
+                for (final change in _failedChanges)
+                  Card(
+                    child: ListTile(
+                      leading: const Icon(Icons.error_outline),
+                      title: Text(_entityName(change['entity_type'])),
+                      subtitle: Text(
+                        '${change['error_text'] ?? 'Помилка синхронізації'}\n'
+                        '${change['remote_json'] == null ? 'Можна повторити' : 'Потрібно вирішити конфлікт у календарі'}',
+                      ),
+                      isThreeLine: true,
+                    ),
+                  ),
+                if (_failedChanges.any((item) => item['remote_json'] == null))
+                  OutlinedButton.icon(
+                    onPressed: status.isSyncing
+                        ? null
+                        : () async {
+                            await widget.syncService.retryFailedChanges();
+                            await _reload();
+                          },
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Повторити невдалі зміни'),
+                  ),
+              ],
+              const SizedBox(height: 12),
+              Text('Останні події',
+                  style: Theme.of(context).textTheme.titleMedium),
+              if (_recentEvents.isEmpty)
+                const ListTile(title: Text('Подій ще немає'))
+              else
+                for (final event in _recentEvents)
+                  ListTile(
+                    dense: true,
+                    leading: Icon(_eventIcon(event['event_type'])),
+                    title: Text(event['description']?.toString() ?? 'Подія'),
+                    subtitle: Text(
+                      '${_entityName(event['entity_type'])} · ${_formatEventTime(event['created_at'])}',
+                    ),
+                  ),
               const SizedBox(height: 16),
               FilledButton.icon(
                 onPressed: status.isSyncing
@@ -108,6 +153,8 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
     final breaks = await db.countBreaks();
     final pending = await db.pendingCount();
     final failed = await db.failedCount();
+    final failedChanges = await db.failedChanges();
+    final recentEvents = await db.recentSyncEvents(limit: 30);
 
     if (!mounted) return;
     setState(() {
@@ -118,7 +165,30 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
       _breaksCount = breaks;
       _pendingCount = pending;
       _failedCount = failed;
+      _failedChanges = failedChanges;
+      _recentEvents = recentEvents;
     });
+  }
+
+  String _entityName(Object? value) => switch (value?.toString()) {
+        'appointments' => 'Запис клієнта',
+        'breaks' => 'Блокування часу',
+        _ => 'Загальна синхронізація',
+      };
+
+  IconData _eventIcon(Object? value) => switch (value?.toString()) {
+        'synced' => Icons.cloud_done_outlined,
+        'sync_completed' => Icons.sync,
+        'failed' || 'sync_error' => Icons.cloud_off_outlined,
+        'retry' => Icons.refresh,
+        _ => Icons.save_outlined,
+      };
+
+  String _formatEventTime(Object? value) {
+    final date = DateTime.tryParse(value?.toString() ?? '');
+    return date == null
+        ? 'час невідомий'
+        : DateFormat('dd.MM HH:mm:ss').format(date.toLocal());
   }
 
   String _formatBytes(int bytes) {

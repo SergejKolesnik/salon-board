@@ -12,7 +12,7 @@ import '../../features/calendar/calendar_models.dart';
 class LocalDatabase {
   LocalDatabase({Uuid? uuid}) : _uuid = uuid ?? const Uuid();
 
-  static const _databaseVersion = 2;
+  static const _databaseVersion = 3;
 
   final Uuid _uuid;
   Database? _database;
@@ -208,6 +208,12 @@ class LocalDatabase {
         baseVersion: baseVersion,
         data: data,
       );
+      await _insertSyncEvent(txn,
+          eventType: 'saved_local',
+          entityType: 'appointments',
+          localId: key,
+          description:
+              '$clientName · $date $startTime · збережено на телефоні');
     });
     return CalendarAppointment(
       localId: key,
@@ -243,6 +249,11 @@ class LocalDatabase {
           where: 'entity_type=? AND local_id=?',
           whereArgs: ['appointments', appointment.localId],
         );
+        await _insertSyncEvent(txn,
+            eventType: 'saved_local',
+            entityType: 'appointments',
+            localId: appointment.localId,
+            description: 'Видалення збережено на телефоні');
         return;
       }
       await txn.update(
@@ -261,6 +272,11 @@ class LocalDatabase {
         baseVersion: appointment.version,
         data: {'version': appointment.version},
       );
+      await _insertSyncEvent(txn,
+          eventType: 'saved_local',
+          entityType: 'appointments',
+          localId: appointment.localId,
+          description: 'Видалення збережено на телефоні');
     });
   }
 
@@ -323,6 +339,11 @@ class LocalDatabase {
           'version': baseVersion,
         },
       );
+      await _insertSyncEvent(txn,
+          eventType: 'saved_local',
+          entityType: 'breaks',
+          localId: key,
+          description: '$label · $date $startTime · збережено на телефоні');
     });
     return CalendarBreak(
       localId: key,
@@ -348,6 +369,11 @@ class LocalDatabase {
           where: 'entity_type=? AND local_id=?',
           whereArgs: ['breaks', item.localId],
         );
+        await _insertSyncEvent(txn,
+            eventType: 'saved_local',
+            entityType: 'breaks',
+            localId: item.localId,
+            description: 'Видалення збережено на телефоні');
         return;
       }
       await txn.update(
@@ -366,6 +392,11 @@ class LocalDatabase {
         baseVersion: item.version,
         data: {'version': item.version},
       );
+      await _insertSyncEvent(txn,
+          eventType: 'saved_local',
+          entityType: 'breaks',
+          localId: item.localId,
+          description: 'Видалення збережено на телефоні');
     });
   }
 
@@ -512,6 +543,92 @@ class LocalDatabase {
     );
   }
 
+  /// Returns failed outbox items with human-readable context for diagnostics.
+  Future<List<Map<String, Object?>>> failedChanges() async {
+    final db = await database;
+    return db.query(
+      'pending_changes',
+      where: "COALESCE(error_text, '') <> ''",
+      orderBy: 'created_at DESC, id DESC',
+      limit: 50,
+    );
+  }
+
+  /// Requeues failed changes that do not need an explicit conflict decision.
+  Future<int> retryFailedChanges() async {
+    final db = await database;
+    return db.update(
+      'pending_changes',
+      {'error_text': null},
+      where: "COALESCE(error_text, '') <> '' AND remote_json IS NULL",
+    );
+  }
+
+  /// Stores one local sync event; diagnostics must never block a sync operation.
+  Future<void> recordSyncEvent({
+    required String eventType,
+    String? entityType,
+    String? localId,
+    String? description,
+  }) async {
+    final db = await database;
+    try {
+      await db.transaction((txn) => _insertSyncEvent(txn,
+          eventType: eventType,
+          entityType: entityType,
+          localId: localId,
+          description: description));
+    } catch (_) {
+      // Auxiliary diagnostics must not turn a successful data sync into a failure.
+    }
+  }
+
+  Future<void> _insertSyncEvent(DatabaseExecutor txn,
+      {required String eventType,
+      String? entityType,
+      String? localId,
+      String? description}) async {
+    await txn.insert('sync_events', {
+      'event_type': eventType,
+      'entity_type': entityType,
+      'local_id': localId,
+      'description': description,
+      'created_at': DateTime.now().toUtc().toIso8601String(),
+    });
+    await txn.rawDelete('''
+      DELETE FROM sync_events WHERE id NOT IN
+        (SELECT id FROM sync_events ORDER BY id DESC LIMIT 200)
+    ''');
+  }
+
+  /// Adds a compact local audit entry without storing credentials or request bodies.
+  Future<String> _scheduleEventLabel(
+      DatabaseExecutor txn, String entityType, String localId) async {
+    final isAppointment = entityType == 'appointments';
+    final rows = await txn.query(
+      isAppointment ? 'appointments_cache' : 'breaks_cache',
+      columns: isAppointment
+          ? ['client_name', 'appt_date', 'start_time']
+          : ['label', 'break_date', 'start_time'],
+      where: 'local_id=?',
+      whereArgs: [localId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return '';
+    final row = rows.first;
+    final name = (row[isAppointment ? 'client_name' : 'label'] ?? '').toString();
+    final rawDate = (row[isAppointment ? 'appt_date' : 'break_date'] ?? '').toString();
+    final parsedDate = DateTime.tryParse(rawDate);
+    final date = parsedDate == null ? rawDate : DateFormat('dd.MM').format(parsedDate);
+    final time = (row['start_time'] ?? '').toString();
+    return [name, date, time].where((part) => part.isNotEmpty).join(' · ');
+  }
+
+  Future<List<Map<String, Object?>>> recentSyncEvents({int limit = 50}) async {
+    final db = await database;
+    return db.query('sync_events', orderBy: 'id DESC', limit: limit);
+  }
+
   Future<int> pendingCount() async {
     final db = await database;
     final rows =
@@ -543,14 +660,19 @@ class LocalDatabase {
         final type = _tableForType(entityType);
         final localId = error['local_id']?.toString();
         if (type == null || localId == null) continue;
+        final context = await _scheduleEventLabel(txn, entityType, localId);
+        final detail = error['detail']?.toString() ?? 'Помилка синхронізації';
         await txn.update(
           'pending_changes',
-          {
-            'error_text': error['detail']?.toString() ?? 'Помилка синхронізації'
-          },
+          {'error_text': detail},
           where: 'entity_type=? AND local_id=?',
           whereArgs: [entityType, localId],
         );
+        await _insertSyncEvent(txn,
+            eventType: 'failed',
+            entityType: entityType,
+            localId: localId,
+            description: [context, detail].where((part) => part.isNotEmpty).join(' · '));
       }
       for (final entry in mappings.entries) {
         final entityType = entry.key.toString();
@@ -561,6 +683,7 @@ class LocalDatabase {
           if (localId == null) continue;
           final serverId = _asInt(mapping['server_id']);
           final serverVersion = _asInt(mapping['server_version']);
+          final context = await _scheduleEventLabel(txn, entityType, localId);
           if (serverId != null) {
             await txn.update(
               '${table}_cache',
@@ -577,6 +700,13 @@ class LocalDatabase {
             where: 'entity_type=? AND local_id=?',
             whereArgs: [entityType, localId],
           );
+          await _insertSyncEvent(txn,
+              eventType: 'synced',
+              entityType: entityType,
+              localId: localId,
+              description: context.isEmpty
+                  ? 'Підтверджено сервером'
+                  : '$context · синхронізовано');
         }
       }
     });
@@ -691,6 +821,7 @@ class LocalDatabase {
     await _createScheduleTables(db);
     await _createOutbox(db);
     await _createMeta(db);
+    await _createSyncEvents(db);
   }
 
   Future<void> _upgradeSchema(
@@ -730,6 +861,20 @@ class LocalDatabase {
       await db.execute('DROP TABLE breaks_cache_v1');
       await _createOutbox(db);
     }
+    if (oldVersion < 3) await _createSyncEvents(db);
+  }
+
+  Future<void> _createSyncEvents(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type TEXT NOT NULL,
+        entity_type TEXT,
+        local_id TEXT,
+        description TEXT,
+        created_at TEXT NOT NULL
+      )
+    ''');
   }
 
   Future<void> _createReferenceTables(Database db) async {
