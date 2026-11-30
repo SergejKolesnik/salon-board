@@ -128,6 +128,17 @@ class SyncService {
     return future.whenComplete(() => _activeSync = null);
   }
 
+  /// Retries server-rejected changes that do not have an unresolved conflict.
+  Future<void> retryFailedChanges() async {
+    final retried = await _database.retryFailedChanges();
+    await _refreshQueueCounts();
+    if (retried > 0) await _database.recordSyncEvent(
+      eventType: 'retry',
+      description: 'Повторно поставлено в чергу: $retried',
+    );
+    await syncNow();
+  }
+
   Future<void> _runSync({bool retriedAfterSessionRefresh = false}) async {
     if (!status.value.isOnline) {
       await _refreshQueueCounts();
@@ -161,11 +172,16 @@ class SyncService {
       final pendingCount = await _database.pendingCount();
       final failedCount = await _database.failedCount();
       final lastSuccessfulSync = await _database.loadLastSyncAt();
+      await _database.recordSyncEvent(
+        eventType: 'sync_completed',
+        description: 'Отримано актуальні дані із сервера',
+      );
       status.value = status.value.copyWith(
         isSyncing: false,
         lastSyncAt: lastSuccessfulSync,
         pendingCount: pendingCount,
         failedCount: failedCount,
+        syncRevision: status.value.syncRevision + 1,
         message: failedCount > 0
             ? 'Є зміни, які потребують уваги'
             : pushedCount > 0
@@ -207,6 +223,12 @@ class SyncService {
         error: syncErrorMessage,
         clearMessage: true,
       );
+      await _database.recordSyncEvent(
+        eventType: 'sync_error',
+        description: isUnauthorized
+            ? 'Не вдалося відновити мобільний доступ'
+            : 'Не вдалося зв’язатися із сервером; локальні дані збережені',
+      );
     }
   }
 
@@ -244,9 +266,7 @@ class SyncService {
     if (reconnected) {
       _reconnectTimer?.cancel();
       _reconnectTimer = Timer(const Duration(seconds: 1), () {
-        if (status.value.pendingCount > 0 || status.value.lastSyncAt != null) {
-          unawaited(syncNow());
-        }
+        unawaited(syncNow());
       });
     }
   }

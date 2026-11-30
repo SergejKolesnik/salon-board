@@ -6,6 +6,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/api/api_client.dart';
 import '../../core/sync/sync_service.dart';
+import '../diagnostics/sync_diagnostics_screen.dart';
 import 'pwa_bridge.dart';
 
 /// Shows the existing Body Balance PWA inside the Android application.
@@ -25,7 +26,7 @@ class _PwaScreenState extends State<PwaScreen> {
   String? _error;
   bool _loading = true;
   bool _refreshingSession = false;
-  DateTime? _lastRenderedSync;
+  int _lastRenderedSyncRevision = 0;
 
   @override
   void initState() {
@@ -41,9 +42,9 @@ class _PwaScreenState extends State<PwaScreen> {
   }
 
   void _onSyncStatusChanged() {
-    final completed = widget.syncService.status.value.lastSyncAt;
-    if (completed == null || completed == _lastRenderedSync) return;
-    _lastRenderedSync = completed;
+    final revision = widget.syncService.status.value.syncRevision;
+    if (revision == 0 || revision == _lastRenderedSyncRevision) return;
+    _lastRenderedSyncRevision = revision;
     unawaited(_controller?.runJavaScript('window.salonNativeRefresh?.()'));
     unawaited(_controller?.runJavaScript('window.salonNativeSyncStatus?.()'));
   }
@@ -53,11 +54,21 @@ class _PwaScreenState extends State<PwaScreen> {
     final id = request['id'];
     Map<String, Object?> reply;
     try {
-      final result = await PwaBridge(widget.syncService).handle(
-        request['action'] as String,
-        Map<String, dynamic>.from(request['data'] as Map? ?? {}),
-      );
-      reply = {'id': id, 'result': result};
+      final action = request['action'] as String;
+      if (action == 'showDiagnostics') {
+        if (mounted) {
+          unawaited(Navigator.of(context).push<void>(MaterialPageRoute(
+            builder: (_) => SyncDiagnosticsScreen(syncService: widget.syncService),
+          )));
+        }
+        reply = {'id': id, 'result': {'ok': true}};
+      } else {
+        final result = await PwaBridge(widget.syncService).handle(
+          action,
+          Map<String, dynamic>.from(request['data'] as Map? ?? {}),
+        );
+        reply = {'id': id, 'result': result};
+      }
     } catch (error) {
       reply = {'id': id, 'error': error.toString().replaceFirst('Bad state: ', '')};
     }

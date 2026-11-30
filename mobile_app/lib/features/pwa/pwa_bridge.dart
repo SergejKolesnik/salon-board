@@ -1,3 +1,7 @@
+import 'dart:async';
+
+import 'package:flutter_contacts/flutter_contacts.dart';
+
 import '../../core/sync/sync_service.dart';
 import '../calendar/calendar_models.dart';
 
@@ -9,6 +13,23 @@ class PwaBridge {
 
   Future<Object?> handle(String action, Map<String, dynamic> data) async {
     switch (action) {
+      case 'pickContact':
+        final permission = await FlutterContacts.permissions
+            .request(PermissionType.read);
+        if (permission != PermissionStatus.granted) {
+          throw StateError('Надайте доступ до контактів, щоб вибрати клієнта.');
+        }
+        final contact = await FlutterContacts.native.showPicker(
+          properties: {ContactProperty.name, ContactProperty.phone},
+        );
+        if (contact == null) return null;
+        final phone = contact.phones.isEmpty ? '' : contact.phones.first.number;
+        final firstName = contact.name?.first.trim() ?? '';
+        final lastName = contact.name?.last.trim() ?? '';
+        return {
+          'name': [contact.displayName ?? '$firstName $lastName'.trim()],
+          'tel': [phone],
+        };
       case 'me':
         final profile = await sync.accountProfile();
         final masters = await sync.database.loadMasters();
@@ -89,9 +110,32 @@ class PwaBridge {
           'failedCount': state.failedCount,
           'lastSyncAt': state.lastSyncAt?.toIso8601String(),
           'error': state.error,
+          'message': state.message,
+          'syncRevision': state.syncRevision,
         };
       case 'syncNow':
         await sync.syncNow();
+        return {'ok': true};
+      case 'resolveConflict':
+        final localId = data['local_id']?.toString() ?? '';
+        final entity = data['entity_type']?.toString() ?? '';
+        final keepLocal = data['choice'] == 'local';
+        if (localId.isEmpty || !{'appointments', 'breaks'}.contains(entity)) {
+          throw ArgumentError('Не вдалося визначити конфліктний запис');
+        }
+        if (entity == 'appointments') {
+          if (keepLocal) {
+            await sync.database.keepLocalAppointment(localId);
+          } else {
+            await sync.database.useServerAppointment(localId);
+          }
+        } else if (keepLocal) {
+          await sync.database.keepLocalBreak(localId);
+        } else {
+          await sync.database.useServerBreak(localId);
+        }
+        await sync.hydrate();
+        if (keepLocal) unawaited(sync.syncNow());
         return {'ok': true};
       default:
         throw ArgumentError('Невідома локальна дія');
@@ -131,6 +175,7 @@ class PwaBridge {
     'start_time': a.startTime, 'duration_min': a.durationMin, 'notes': a.notes,
     'status': a.status, 'version': a.version, 'is_pending': a.isPending,
     'sync_error': a.syncError,
+    'has_server_conflict': a.hasServerConflict,
   };
 
   static Map<String, Object?> _breakJson(CalendarBreak b) => {
@@ -139,5 +184,6 @@ class PwaBridge {
     'break_date': b.date, 'start_time': b.startTime, 'end_time': b.endTime,
     'label': b.label, 'version': b.version, 'is_pending': b.isPending,
     'sync_error': b.syncError,
+    'has_server_conflict': b.hasServerConflict,
   };
 }
