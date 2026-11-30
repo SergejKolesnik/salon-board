@@ -11,6 +11,8 @@ permissions:
 jobs:
   flutter:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: mobile_app
@@ -30,13 +32,26 @@ jobs:
         run: |
           dart run flutter_launcher_icons
           dart run flutter_native_splash:create
-      - name: Configure release Android manifest
+      - name: Configure Android app
         run: |
           sed -i 's/android:label="[^"]*"/android:label="Body Balance CRM"/' android/app/src/main/AndroidManifest.xml
-          sed -i '/<application/i\    <uses-permission android:name="android.permission.INTERNET" />' android/app/src/main/AndroidManifest.xml
-          sed -i '/<application/i\    <uses-permission android:name="android.permission.READ_CONTACTS" />' android/app/src/main/AndroidManifest.xml
-          grep -q 'android.permission.INTERNET' android/app/src/main/AndroidManifest.xml
-          grep -q 'android.permission.READ_CONTACTS' android/app/src/main/AndroidManifest.xml
+          python tool/configure_android.py
+          grep -q 'android.permission.REQUEST_INSTALL_PACKAGES' android/app/src/main/AndroidManifest.xml
+      - name: Prepare stable release signing key
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || (echo "Missing Android signing secrets" && exit 1)
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/body-balance-release.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/body-balance-release.jks" >> "$GITHUB_ENV"
+          echo "ANDROID_STORE_PASSWORD=$ANDROID_STORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+          python tool/configure_android.py
       - name: Format Dart sources
         run: dart format lib test
       - name: Check formatting
@@ -46,7 +61,7 @@ jobs:
       - name: Test
         run: flutter test
       - name: Build release APK
-        run: flutter build apk --release --dart-define=API_BASE_URL=https://salon-board.onrender.com
+        run: flutter build apk --release --build-number "$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))" --dart-define=API_BASE_URL=https://salon-board.onrender.com
       - name: Name release APK
         run: mv build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/body-balance-crm-r${{ github.run_number }}-a${{ github.run_attempt }}.apk
       - uses: actions/upload-artifact@v4
@@ -54,6 +69,35 @@ jobs:
           name: body-balance-crm-r${{ github.run_number }}-a${{ github.run_attempt }}-apk
           path: mobile_app/build/app/outputs/flutter-apk/body-balance-crm-r${{ github.run_number }}-a${{ github.run_attempt }}.apk
           if-no-files-found: error
+
+  publish-android-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: flutter
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: body-balance-crm-r${{ github.run_number }}-a${{ github.run_attempt }}-apk
+          path: release-files
+      - name: Create Android update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apk="release-files/body-balance-crm-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}.apk"
+          build_number=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))
+          sha256=$(sha256sum "$apk" | cut -d ' ' -f 1)
+          version_name=$(sed -E -n 's/^version:[[:space:]]*([^+]+)\+.*/\1/p' mobile_app/pubspec.yaml | head -n 1)
+          printf '{"version_name":"%s","build_number":%s,"apk_url":"https://github.com/SergejKolesnik/salon-board/releases/latest/download/body-balance-crm.apk","sha256":"%s"}\n' "$version_name" "$build_number" "$sha256" > release-files/latest.json
+          tag="android-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" "$apk#body-balance-crm.apk" release-files/latest.json \
+            --repo SergejKolesnik/salon-board \
+            --target "$GITHUB_SHA" \
+            --title "Body Balance Android $version_name (build $build_number)" \
+            --notes "Автоматична збірка Android. APK підписаний постійним ключем для оновлення застосунку." \
+            --latest
 
   backend-contract:
     runs-on: ubuntu-latest
