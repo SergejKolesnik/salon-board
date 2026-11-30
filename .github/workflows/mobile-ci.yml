@@ -87,12 +87,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           apk="release-files/body-balance-crm-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}.apk"
+          cp "$apk" release-files/body-balance-crm.apk
           build_number=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))
           sha256=$(sha256sum "$apk" | cut -d ' ' -f 1)
           version_name=$(sed -E -n 's/^version:[[:space:]]*([^+]+)\+.*/\1/p' mobile_app/pubspec.yaml | head -n 1)
           printf '{"version_name":"%s","build_number":%s,"apk_url":"https://github.com/SergejKolesnik/salon-board/releases/latest/download/body-balance-crm.apk","sha256":"%s"}\n' "$version_name" "$build_number" "$sha256" > release-files/latest.json
           tag="android-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}"
-          gh release create "$tag" "$apk#body-balance-crm.apk" release-files/latest.json \
+          gh release create "$tag" release-files/body-balance-crm.apk release-files/latest.json \
             --repo SergejKolesnik/salon-board \
             --target "$GITHUB_SHA" \
             --title "Body Balance Android $version_name (build $build_number)" \
