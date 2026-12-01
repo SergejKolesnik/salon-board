@@ -17,6 +17,70 @@ def add_manifest_permission(manifest: str, permission: str) -> str:
     return manifest
 
 
+def find_matching_brace(source: str, open_index: int) -> int:
+    """Return the closing brace for a simple Gradle DSL block."""
+    depth = 0
+    for index in range(open_index, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+    raise RuntimeError("Could not find the end of a generated Gradle block")
+
+
+def configure_release_build_type(source: str, *, kotlin_dsl: bool) -> str:
+    """Explicitly attach the persistent signing config to release builds."""
+    signing_line = (
+        'signingConfig = signingConfigs.getByName("release")'
+        if kotlin_dsl
+        else "signingConfig signingConfigs.release"
+    )
+    build_types_match = re.search(r"\bbuildTypes\s*\{", source)
+    if build_types_match:
+        build_types_open = build_types_match.end() - 1
+        build_types_close = find_matching_brace(source, build_types_open)
+        build_types_body = source[build_types_open + 1 : build_types_close]
+        release_match = re.search(
+            r"\b(?:release|getByName\([\"']release[\"']\))\s*\{",
+            build_types_body,
+        )
+        if release_match:
+            release_open = build_types_open + 1 + release_match.end() - 1
+            release_close = find_matching_brace(source, release_open)
+            release_body = source[release_open + 1 : release_close]
+            release_body = re.sub(
+                r"(?m)^\s*signingConfig\s*(?:=)?\s*[^\n]*(?:\n|$)",
+                "",
+                release_body,
+            )
+            replacement = (
+                "{"
+                + release_body.rstrip()
+                + ("\n" if release_body.strip() else "")
+                + "            "
+                + signing_line
+                + "\n        "
+                + "}"
+            )
+            return source[:release_open] + replacement + source[release_close + 1 :]
+
+        release_block = "\n        release {\n            " + signing_line + "\n        }\n    "
+        return source[:build_types_close] + release_block + source[build_types_close:]
+
+    android_match = re.search(r"\bandroid\s*\{", source)
+    if not android_match:
+        raise RuntimeError("Could not find the generated Android Gradle block")
+    android_open = android_match.end() - 1
+    release_block = (
+        "\n    buildTypes {\n        release {\n            "
+        + signing_line
+        + "\n        }\n    }\n"
+    )
+    return source[: android_open + 1] + release_block + source[android_open + 1 :]
+
+
 def configure_signing() -> None:
     keystore = os.environ.get("ANDROID_KEYSTORE_PATH")
     if not keystore:
@@ -54,12 +118,7 @@ def configure_signing() -> None:
 '''
         if 'create("release")' not in source:
             source = source.replace("android {", "android {\n" + signing, 1)
-        source = re.sub(
-            r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)',
-            'signingConfig = signingConfigs.getByName("release")',
-            source,
-            count=1,
-        )
+        source = configure_release_build_type(source, kotlin_dsl=True)
     else:
         signing = '''    def releaseProps = new Properties()
     releaseProps.load(rootProject.file("key.properties").newInputStream())
@@ -74,14 +133,7 @@ def configure_signing() -> None:
 '''
         if "signingConfigs {" not in source:
             source = source.replace("android {", "android {\n" + signing, 1)
-        source = re.sub(
-            r"signingConfig\s+signingConfigs\.debug",
-            "signingConfig signingConfigs.release",
-            source,
-            count=1,
-        )
-    if "signingConfigs.getByName(\"release\")" not in source and "signingConfig signingConfigs.release" not in source:
-        raise RuntimeError("Could not set the generated Android release signing configuration")
+        source = configure_release_build_type(source, kotlin_dsl=False)
     path.write_text(source, encoding="utf-8")
 
 
