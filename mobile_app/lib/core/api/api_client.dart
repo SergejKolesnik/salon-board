@@ -5,6 +5,8 @@ import 'package:dio/dio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class ApiClient {
+  static const _syncReceiveTimeout = Duration(seconds: 90);
+
   static const baseUrl = String.fromEnvironment(
     'API_BASE_URL',
     defaultValue: 'https://salon-board.onrender.com',
@@ -57,7 +59,7 @@ class ApiClient {
     // Render may need to start the server after an idle period.
     final response = await _dio.post<Map<String, dynamic>>(
       '/api/mobile/session',
-      options: Options(receiveTimeout: const Duration(seconds: 60)),
+      options: Options(receiveTimeout: _syncReceiveTimeout),
     );
     return response.data ?? <String, dynamic>{};
   }
@@ -73,8 +75,10 @@ class ApiClient {
   }
 
   Future<Map<String, dynamic>> bootstrap() async {
-    final response =
-        await _dio.get<Map<String, dynamic>>('/api/sync/bootstrap');
+    final response = await _dio.get<Map<String, dynamic>>(
+      '/api/sync/bootstrap',
+      options: Options(receiveTimeout: _syncReceiveTimeout),
+    );
     return response.data ?? <String, dynamic>{};
   }
 
@@ -82,6 +86,7 @@ class ApiClient {
     final response = await _dio.get<Map<String, dynamic>>(
       '/api/sync/pull',
       queryParameters: {'since': since},
+      options: Options(receiveTimeout: _syncReceiveTimeout),
     );
     return response.data ?? <String, dynamic>{};
   }
@@ -107,6 +112,7 @@ class ApiClient {
     final response = await _dio.post<Map<String, dynamic>>(
       '/api/sync/push',
       data: payload,
+      options: Options(receiveTimeout: _syncReceiveTimeout),
     );
     return response.data ?? <String, dynamic>{};
   }

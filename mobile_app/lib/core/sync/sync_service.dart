@@ -22,6 +22,8 @@ class SyncService {
   final Connectivity _connectivity = Connectivity();
   StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
   Timer? _reconnectTimer;
+  Timer? _retryTimer;
+  Duration _retryDelay = const Duration(seconds: 15);
   Future<void>? _activeSync;
   bool _wasOnline = false;
 
@@ -123,6 +125,8 @@ class SyncService {
   Future<void> syncNow() {
     final active = _activeSync;
     if (active != null) return active;
+    _retryTimer?.cancel();
+    _retryTimer = null;
     final future = _runSync();
     _activeSync = future;
     return future.whenComplete(() => _activeSync = null);
@@ -174,6 +178,9 @@ class SyncService {
       final pendingCount = await _database.pendingCount();
       final failedCount = await _database.failedCount();
       final lastSuccessfulSync = await _database.loadLastSyncAt();
+      _retryTimer?.cancel();
+      _retryTimer = null;
+      _retryDelay = const Duration(seconds: 15);
       await _database.recordSyncEvent(
         eventType: 'sync_completed',
         description: 'Отримано актуальні дані із сервера',
@@ -212,12 +219,13 @@ class SyncService {
         }
       }
       final counts = await _readQueueCounts();
+      final isQueuedMutationConflict = displayError is StateError &&
+          displayError.toString().contains('несинхронізовані');
       final syncErrorMessage = isUnauthorized
           ? 'Не вдалося відновити мобільний доступ. Локальні зміни збережені.'
-          : displayError is StateError &&
-                  displayError.toString().contains('несинхронізовані')
+          : isQueuedMutationConflict
               ? displayError.toString().replaceFirst('Bad state: ', '')
-              : 'Не вдалося синхронізувати. Локальні зміни збережені й будуть надіслані пізніше.';
+              : 'Не вдалося синхронізувати: ${_describeSyncError(displayError)}. Локальні зміни збережені й будуть надіслані пізніше.';
       status.value = status.value.copyWith(
         isSyncing: false,
         pendingCount: counts.$1,
@@ -229,8 +237,14 @@ class SyncService {
         eventType: 'sync_error',
         description: isUnauthorized
             ? 'Не вдалося відновити мобільний доступ'
-            : 'Не вдалося зв’язатися із сервером; локальні дані збережені',
+            : isQueuedMutationConflict
+                ? syncErrorMessage
+                : 'Збій синхронізації: ${_describeSyncError(displayError)}; локальні дані збережені',
       );
+      if (!isUnauthorized && !isQueuedMutationConflict &&
+          _isTransientSyncError(displayError)) {
+        _scheduleSyncRetry();
+      }
     }
   }
 
@@ -247,8 +261,60 @@ class SyncService {
         await _database.failedCount(),
       );
 
+  bool _isTransientSyncError(Object error) {
+    if (error is! DioException) return false;
+    final statusCode = error.response?.statusCode;
+    if (statusCode != null) {
+      return statusCode == 408 || statusCode == 429 || statusCode >= 500;
+    }
+    return switch (error.type) {
+      DioExceptionType.connectionTimeout ||
+      DioExceptionType.sendTimeout ||
+      DioExceptionType.receiveTimeout ||
+      DioExceptionType.connectionError => true,
+      _ => false,
+    };
+  }
+
+  String _describeSyncError(Object error) {
+    if (error is DioException) {
+      final statusCode = error.response?.statusCode;
+      if (statusCode != null) {
+        return switch (statusCode) {
+          401 => 'сервер не прийняв сесію (HTTP 401)',
+          403 => 'сервер відхилив запит (HTTP 403)',
+          408 => 'сервер перервав запит (HTTP 408)',
+          429 => 'сервер тимчасово обмежив запити (HTTP 429)',
+          >= 500 => 'сервер тимчасово недоступний (HTTP $statusCode)',
+          _ => 'помилка відповіді сервера (HTTP $statusCode)',
+        };
+      }
+      return switch (error.type) {
+        DioExceptionType.connectionTimeout => 'час з’єднання із сервером вичерпано',
+        DioExceptionType.sendTimeout => 'не вдалося вчасно надіслати запит',
+        DioExceptionType.receiveTimeout => 'сервер не відповів упродовж 90 секунд',
+        DioExceptionType.connectionError => 'немає з’єднання із сервером',
+        _ => 'мережевий збій (${error.type.name})',
+      };
+    }
+    return 'неочікувана помилка обміну із сервером';
+  }
+
+  void _scheduleSyncRetry() {
+    if (!status.value.isOnline || _retryTimer != null) return;
+    final delay = _retryDelay;
+    _retryTimer = Timer(delay, () {
+      _retryTimer = null;
+      if (status.value.isOnline) unawaited(syncNow());
+    });
+    _retryDelay = Duration(
+      seconds: _retryDelay.inSeconds >= 60 ? 120 : _retryDelay.inSeconds * 2,
+    );
+  }
+
   Future<void> dispose() async {
     _reconnectTimer?.cancel();
+    _retryTimer?.cancel();
     await _connectivitySub?.cancel();
     status.dispose();
   }
@@ -265,8 +331,13 @@ class SyncService {
     final reconnected = isOnline && !_wasOnline;
     _wasOnline = isOnline;
     status.value = status.value.copyWith(isOnline: isOnline);
+    if (!isOnline) {
+      _retryTimer?.cancel();
+      _retryTimer = null;
+    }
     if (reconnected) {
       _reconnectTimer?.cancel();
+      _retryDelay = const Duration(seconds: 15);
       _reconnectTimer = Timer(const Duration(seconds: 1), () {
         unawaited(syncNow());
       });

@@ -46,7 +46,7 @@ const nativeRequests=new Map();
 function nativeCall(action,data){
   return new Promise(function(resolve,reject){
     const id=++nativeRequestId;
-    const timeout=action==="syncNow"?130000:15000;
+    const timeout=action==="syncNow"?240000:15000;
     const timer=setTimeout(function(){nativeRequests.delete(id);reject(new Error("Телефон не відповів. Перевірте збереження та повторіть дію."));},timeout);
     nativeRequests.set(id,{resolve:function(value){clearTimeout(timer);resolve(value);},reject:function(error){clearTimeout(timer);reject(error);}});
     try{window.SalonNative.postMessage(JSON.stringify({id,action,data:data||{}}));}
