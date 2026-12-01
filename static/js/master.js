@@ -65,7 +65,16 @@ window.salonNativeSyncStatus=async function(){
   try{
     const state=await nativeCall("syncStatus",{});
     let bar=document.getElementById("nativeSyncStatus");
-    if(!bar){bar=document.createElement("div");bar.id="nativeSyncStatus";bar.style.cssText="position:fixed;z-index:55;left:10px;top:calc(env(safe-area-inset-top) + 8px);padding:6px 10px;border-radius:999px;background:#1e1e22;color:#e4e4e7;font:500 12px Inter,system-ui;pointer-events:none;opacity:.92";document.body.appendChild(bar);}
+    if(!bar){
+      bar=document.createElement("div");
+      bar.id="nativeSyncStatus";
+      bar.className="native-sync-status";
+      const topbar=document.querySelector(".topbar");
+      if(topbar&&topbar.parentNode)topbar.insertAdjacentElement("afterend",bar);
+      else document.body.appendChild(bar);
+    }
+    bar.classList.toggle("is-error",!!state.error||state.failedCount>0);
+    bar.classList.toggle("is-syncing",!!state.isSyncing);
     bar.textContent=state.error?state.error:state.failedCount?"Потрібна увага: "+state.failedCount+" змін · відкрийте діагностику":state.isSyncing?"Синхронізуємо…":state.pendingCount?"Збережено на телефоні · очікує відправлення: "+state.pendingCount:state.message||"Синхронізовано";
     const saveState=state.error?"Запис збережено на телефоні. "+state.error:state.failedCount?"Збережено на телефоні. "+state.failedCount+" змін потребують уваги.":state.isSyncing?"Збережено на телефоні. Синхронізуємо…":state.pendingCount?"Збережено на телефоні. Очікує відправлення: "+state.pendingCount:"Синхронізовано з хмарою.";
     updateSaveConfirmationSync(saveState);
@@ -1790,6 +1799,10 @@ function ensureMasterMenuUi(){
   overlay.id="masterMenuOverlay";
   overlay.className="master-menu-overlay hidden";
   overlay.innerHTML='<section class="master-menu-sheet" role="dialog" aria-modal="true" aria-label="Меню майстра"><p class="master-menu-title">Меню</p><button class="master-menu-item" data-action="clients"><span>👥</span>Клієнти</button><button class="master-menu-item" data-action="services"><span>⚙</span>Послуги</button><button class="master-menu-item" data-action="body"><span>⚖</span>Вимірювання</button><button class="master-menu-item" data-action="about"><span>ⓘ</span>Про програму</button><button class="master-menu-item" data-action="refresh"><span>↻</span>Оновити застосунок</button></section>';
+  const currentName=document.createElement("p");
+  currentName.className="master-menu-current-name";
+  currentName.textContent=name.textContent.trim();
+  overlay.querySelector(".master-menu-sheet").insertBefore(currentName,overlay.querySelector(".master-menu-sheet").children[1]);
   document.body.appendChild(overlay);
   if(window.SalonNative){const diagnostics=document.createElement("button");diagnostics.className="master-menu-item";diagnostics.dataset.action="diagnostics";diagnostics.textContent="♡ Діагностика синхронізації";overlay.querySelector(".master-menu-sheet").appendChild(diagnostics);}
   function close(){overlay.classList.add("hidden");}
