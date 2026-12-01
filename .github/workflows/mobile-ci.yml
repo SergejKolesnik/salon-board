@@ -78,7 +78,9 @@ jobs:
           mv "$RUNNER_TEMP/body-balance-release-signed.apk" "$apk"
           "$apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apk-signature.txt"
           expected_sha256="$(keytool -list -v -keystore "$ANDROID_KEYSTORE_PATH" -alias "$ANDROID_KEY_ALIAS" -storepass "$ANDROID_STORE_PASSWORD" | awk -F': ' '/SHA256:/{gsub(":", "", $2); print tolower($2); exit}')"
-          actual_sha256="$(awk -F': ' '/Signer #1 certificate SHA-256 digest:/{print tolower($2); exit}' "$RUNNER_TEMP/apk-signature.txt")"
+          actual_sha256="$(awk -F': ' '/certificate SHA-256 digest:/{print tolower($NF); exit}' "$RUNNER_TEMP/apk-signature.txt")"
+          echo "Keystore certificate SHA-256: $expected_sha256"
+          echo "APK certificate SHA-256: $actual_sha256"
           test -n "$expected_sha256" && test "$actual_sha256" = "$expected_sha256" || (echo "APK signature does not match the stable release key" && exit 1)
       - name: Name release APK
         run: mv build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/body-balance-crm-r${{ github.run_number }}-a${{ github.run_attempt }}.apk
