@@ -1499,7 +1499,7 @@ function ensureAboutAppUi(){
   dialog.innerHTML=`<section class="about-app-card" role="dialog" aria-modal="true" aria-labelledby="aboutAppTitle">
     <h2 id="aboutAppTitle">Про програму</h2>
     <p>Salon Board — робочий розклад і записи Body Balance.</p>
-    <p class="about-app-version">Android-версія 0.3.1+6</p>
+    <p class="about-app-version">Android-версія: перевіряємо…</p>
     <p>Дані зберігаються на пристрої для швидкого запуску та оновлюються з інтернету у фоні.</p>
     <button class="about-app-close" type="button">Гаразд</button>
   </section>`;
@@ -1508,9 +1508,23 @@ function ensureAboutAppUi(){
   dialog.addEventListener("click",function(event){if(event.target===dialog)close();});
   dialog.querySelector(".about-app-close").onclick=close;
 }
-function openAboutApp(){
+async function openAboutApp(){
   const dialog=document.getElementById("aboutAppOverlay");
-  if(dialog)dialog.classList.remove("hidden");
+  if(!dialog)return;
+  dialog.classList.remove("hidden");
+  const versionLabel=dialog.querySelector(".about-app-version");
+  if(!versionLabel)return;
+  if(!window.SalonNative){
+    versionLabel.textContent="Вебверсія";
+    return;
+  }
+  versionLabel.textContent="Android-версія: перевіряємо…";
+  try{
+    const info=await nativeCall("appVersion",{});
+    versionLabel.textContent="Android-версія "+(info&&info.version?info.version:"невідома");
+  }catch(_){
+    versionLabel.textContent="Android-версія недоступна";
+  }
 }
 function applyBrandAssets(){
   const logo=document.querySelector(".topbar img");

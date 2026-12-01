@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_contacts/flutter_contacts.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../core/sync/sync_service.dart';
 import '../calendar/calendar_models.dart';
@@ -13,6 +14,9 @@ class PwaBridge {
 
   Future<Object?> handle(String action, Map<String, dynamic> data) async {
     switch (action) {
+      case 'appVersion':
+        final packageInfo = await PackageInfo.fromPlatform();
+        return {'version': '${packageInfo.version}+${packageInfo.buildNumber}'};
       case 'pickContact':
         final permission = await FlutterContacts.permissions
             .request(PermissionType.read);
