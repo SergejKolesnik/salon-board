@@ -24,7 +24,6 @@ class LoginScreen extends StatefulWidget {
 class _LoginScreenState extends State<LoginScreen> {
   bool _isOpening = true;
   String? _error;
-  bool _hasLocalCalendar = false;
 
   @override
   void initState() {
@@ -42,11 +41,10 @@ class _LoginScreenState extends State<LoginScreen> {
     try {
       await widget.syncService.hydrate();
       final profile = await widget.syncService.accountProfile();
-      final hasSession = await widget.apiClient.hasSession();
-
-      if (hasSession &&
-          profile['role'] == 'master' &&
-          _asInt(profile['master_id']) != null) {
+      // A previously configured device can open its SQLite calendar without
+      // a network round trip, even if the session cookie is missing or expired.
+      if (!mounted) return;
+      if (profile['role'] == 'master' && _asInt(profile['master_id']) != null) {
         _openCalendar();
         unawaited(widget.syncService.syncNow());
         return;
@@ -56,46 +54,21 @@ class _LoginScreenState extends State<LoginScreen> {
       final role = session['role']?.toString() ?? '';
       final masterId = _asInt(session['master_id']);
       if (role != 'master' || masterId == null) {
-        throw StateError('Сервер не повернув профіль майстра для мобільного застосунку.');
+        throw StateError(
+          'Сервер не повернув профіль майстра для мобільного застосунку.',
+        );
       }
       await widget.syncService.setAccountProfile(role, masterId);
       if (!mounted) return;
       _openCalendar();
       unawaited(widget.syncService.syncNow());
     } catch (error) {
-      await _openCachedCalendarIfAvailable();
-      if (!mounted || _hasLocalCalendar) return;
+      if (!mounted) return;
       setState(() {
         _isOpening = false;
         _error = _friendlyError(error);
       });
     }
-  }
-
-  Future<void> _openCachedCalendarIfAvailable() async {
-    final profile = await widget.syncService.accountProfile();
-    var hasSavedMasterProfile = profile['role'] == 'master' &&
-        _asInt(profile['master_id']) != null;
-    final masters = await widget.syncService.database.loadMasters();
-    final hasCachedMaster = masters.any(
-      (master) => _asInt(master['server_id']) != null,
-    );
-    if (!hasSavedMasterProfile && hasCachedMaster) {
-      final masterId = _asInt(masters.first['server_id']);
-      if (masterId != null) {
-        try {
-          await widget.syncService.setAccountProfile('master', masterId);
-          hasSavedMasterProfile = true;
-        } on StateError {
-          // Preserve the current account and its pending changes.
-        }
-      }
-    }
-
-    _hasLocalCalendar = hasSavedMasterProfile;
-    if (!_hasLocalCalendar || !mounted) return;
-    _openCalendar();
-    unawaited(widget.syncService.syncNow());
   }
 
   @override
@@ -148,14 +121,18 @@ class _LoginScreenState extends State<LoginScreen> {
   void _openCalendar() {
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(
-        builder: (_) => PwaScreen(apiClient: widget.apiClient, syncService: widget.syncService),
+        builder: (_) => PwaScreen(
+          apiClient: widget.apiClient,
+          syncService: widget.syncService,
+        ),
       ),
     );
   }
 
   String _friendlyError(Object error) {
     final message = error.toString().toLowerCase();
-    if (message.contains('503') || message.contains('одним активним майстром')) {
+    if (message.contains('503') ||
+        message.contains('одним активним майстром')) {
       return 'Автоматичний доступ налаштований для одного активного майстра. Перевірте список майстрів на сервері.';
     }
     if (message.contains('connection') || message.contains('timeout')) {

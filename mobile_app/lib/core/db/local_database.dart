@@ -12,7 +12,7 @@ import '../../features/calendar/calendar_models.dart';
 class LocalDatabase {
   LocalDatabase({Uuid? uuid}) : _uuid = uuid ?? const Uuid();
 
-  static const _databaseVersion = 3;
+  static const _databaseVersion = 4;
 
   final Uuid _uuid;
   Database? _database;
@@ -42,14 +42,13 @@ class LocalDatabase {
       await _upsertReferenceRows(txn, 'masters_cache', payload['masters']);
       await _upsertReferenceRows(txn, 'services_cache', payload['services']);
       await _upsertReferenceRows(txn, 'clients_cache', payload['clients']);
-      await _applyRemoteRows(
-        txn,
-        'appointments',
-        payload['appointments'],
-      );
+      await _applyRemoteRows(txn, 'appointments', payload['appointments']);
       await _applyRemoteRows(txn, 'breaks', payload['breaks']);
       await _putMeta(
-          txn, 'last_sync_at', payload['server_time']?.toString() ?? '');
+        txn,
+        'last_sync_at',
+        payload['server_time']?.toString() ?? '',
+      );
     });
   }
 
@@ -64,7 +63,10 @@ class LocalDatabase {
       await _applyRemoteRows(txn, 'appointments', changes['appointments']);
       await _applyRemoteRows(txn, 'breaks', changes['breaks']);
       await _putMeta(
-          txn, 'last_sync_at', payload['server_time']?.toString() ?? '');
+        txn,
+        'last_sync_at',
+        payload['server_time']?.toString() ?? '',
+      );
     });
   }
 
@@ -123,8 +125,11 @@ class LocalDatabase {
 
   Future<List<Map<String, Object?>>> loadMasters() async {
     final db = await database;
-    return db.query('masters_cache',
-        where: 'deleted_at IS NULL', orderBy: 'server_id');
+    return db.query(
+      'masters_cache',
+      where: 'deleted_at IS NULL',
+      orderBy: 'server_id',
+    );
   }
 
   /// Writes a booking and its outbox mutation atomically before the UI confirms.
@@ -147,7 +152,6 @@ class LocalDatabase {
     final db = await database;
     final key = localId ?? _uuid.v4();
     final mutationId = _uuid.v4();
-    final isCreate = serverId == null;
     final values = <String, Object?>{
       'local_id': key,
       'server_id': serverId,
@@ -167,6 +171,13 @@ class LocalDatabase {
       'version': baseVersion ?? 0,
     };
     await db.transaction((txn) async {
+      final known = await _knownServerBooking(txn, 'appointments_cache', key);
+      if (serverId == null && known.$1 != null) {
+        serverId = known.$1;
+        baseVersion = known.$2;
+        values['server_id'] = serverId;
+        values['version'] = baseVersion ?? 0;
+      }
       await txn.insert(
         'appointments_cache',
         values,
@@ -179,7 +190,7 @@ class LocalDatabase {
         whereArgs: ['appointments', key],
         limit: 1,
       );
-      final action = isCreate ||
+      final action = serverId == null ||
               (pending.isNotEmpty && pending.first['action'] == 'create')
           ? 'create'
           : 'update';
@@ -208,12 +219,14 @@ class LocalDatabase {
         baseVersion: baseVersion,
         data: data,
       );
-      await _insertSyncEvent(txn,
-          eventType: 'saved_local',
-          entityType: 'appointments',
-          localId: key,
-          description:
-              '$clientName · $date $startTime · збережено на телефоні');
+      await _insertSyncEvent(
+        txn,
+        eventType: 'saved_local',
+        entityType: 'appointments',
+        localId: key,
+        operationId: mutationId,
+        description: '$date $startTime · збережено на телефоні',
+      );
     });
     return CalendarAppointment(
       localId: key,
@@ -238,7 +251,27 @@ class LocalDatabase {
   Future<void> deleteAppointment(CalendarAppointment appointment) async {
     final db = await database;
     await db.transaction((txn) async {
-      if (appointment.serverId == null) {
+      final existing = await txn.query(
+        'appointments_cache',
+        columns: ['server_id', 'version'],
+        where: 'local_id=?',
+        whereArgs: [appointment.localId],
+        limit: 1,
+      );
+      final cached =
+          existing.isEmpty ? const <String, Object?>{} : existing.first;
+      final serverId = appointment.serverId ?? _asInt(cached['server_id']);
+      final baseVersion = appointment.serverId == null
+          ? _asInt(cached['version']) ?? appointment.version
+          : appointment.version;
+      final sent = await txn.query(
+        'in_flight_changes',
+        columns: ['mutation_id'],
+        where: 'entity_type=? AND local_id=?',
+        whereArgs: ['appointments', appointment.localId],
+        limit: 1,
+      );
+      if (serverId == null && sent.isEmpty) {
         await txn.delete(
           'appointments_cache',
           where: 'local_id=?',
@@ -249,11 +282,13 @@ class LocalDatabase {
           where: 'entity_type=? AND local_id=?',
           whereArgs: ['appointments', appointment.localId],
         );
-        await _insertSyncEvent(txn,
-            eventType: 'saved_local',
-            entityType: 'appointments',
-            localId: appointment.localId,
-            description: 'Видалення збережено на телефоні');
+        await _insertSyncEvent(
+          txn,
+          eventType: 'saved_local',
+          entityType: 'appointments',
+          localId: appointment.localId,
+          description: 'Видалення збережено на телефоні',
+        );
         return;
       }
       await txn.update(
@@ -262,21 +297,25 @@ class LocalDatabase {
         where: 'local_id=?',
         whereArgs: [appointment.localId],
       );
+      final mutationId = _uuid.v4();
       await _putPending(
         txn,
         entityType: 'appointments',
         localId: appointment.localId,
-        serverId: appointment.serverId,
+        serverId: serverId,
         action: 'delete',
-        mutationId: _uuid.v4(),
-        baseVersion: appointment.version,
-        data: {'version': appointment.version},
+        mutationId: mutationId,
+        baseVersion: baseVersion,
+        data: {'version': baseVersion},
       );
-      await _insertSyncEvent(txn,
-          eventType: 'saved_local',
-          entityType: 'appointments',
-          localId: appointment.localId,
-          description: 'Видалення збережено на телефоні');
+      await _insertSyncEvent(
+        txn,
+        eventType: 'saved_local',
+        entityType: 'appointments',
+        localId: appointment.localId,
+        operationId: mutationId,
+        description: 'Видалення збережено на телефоні',
+      );
     });
   }
 
@@ -294,22 +333,26 @@ class LocalDatabase {
     final key = localId ?? _uuid.v4();
     final mutationId = _uuid.v4();
     await db.transaction((txn) async {
+      final known = await _knownServerBooking(txn, 'breaks_cache', key);
+      if (serverId == null && known.$1 != null) {
+        serverId = known.$1;
+        baseVersion = known.$2;
+      }
       await txn.insert(
-        'breaks_cache',
-        {
-          'local_id': key,
-          'server_id': serverId,
-          'uuid': key,
-          'master_id': masterId,
-          'break_date': date,
-          'start_time': startTime,
-          'end_time': endTime,
-          'label': label.trim(),
-          'version': baseVersion ?? 0,
-          'deleted_at': null,
-        },
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
+          'breaks_cache',
+          {
+            'local_id': key,
+            'server_id': serverId,
+            'uuid': key,
+            'master_id': masterId,
+            'break_date': date,
+            'start_time': startTime,
+            'end_time': endTime,
+            'label': label.trim(),
+            'version': baseVersion ?? 0,
+            'deleted_at': null,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace);
       final previous = await txn.query(
         'pending_changes',
         columns: ['action'],
@@ -339,11 +382,14 @@ class LocalDatabase {
           'version': baseVersion,
         },
       );
-      await _insertSyncEvent(txn,
-          eventType: 'saved_local',
-          entityType: 'breaks',
-          localId: key,
-          description: '$label · $date $startTime · збережено на телефоні');
+      await _insertSyncEvent(
+        txn,
+        eventType: 'saved_local',
+        entityType: 'breaks',
+        localId: key,
+        operationId: mutationId,
+        description: '$date $startTime · збережено на телефоні',
+      );
     });
     return CalendarBreak(
       localId: key,
@@ -361,19 +407,44 @@ class LocalDatabase {
   Future<void> deleteBreak(CalendarBreak item) async {
     final db = await database;
     await db.transaction((txn) async {
-      if (item.serverId == null) {
-        await txn.delete('breaks_cache',
-            where: 'local_id=?', whereArgs: [item.localId]);
+      final existing = await txn.query(
+        'breaks_cache',
+        columns: ['server_id', 'version'],
+        where: 'local_id=?',
+        whereArgs: [item.localId],
+        limit: 1,
+      );
+      final cached =
+          existing.isEmpty ? const <String, Object?>{} : existing.first;
+      final serverId = item.serverId ?? _asInt(cached['server_id']);
+      final baseVersion = item.serverId == null
+          ? _asInt(cached['version']) ?? item.version
+          : item.version;
+      final sent = await txn.query(
+        'in_flight_changes',
+        columns: ['mutation_id'],
+        where: 'entity_type=? AND local_id=?',
+        whereArgs: ['breaks', item.localId],
+        limit: 1,
+      );
+      if (serverId == null && sent.isEmpty) {
+        await txn.delete(
+          'breaks_cache',
+          where: 'local_id=?',
+          whereArgs: [item.localId],
+        );
         await txn.delete(
           'pending_changes',
           where: 'entity_type=? AND local_id=?',
           whereArgs: ['breaks', item.localId],
         );
-        await _insertSyncEvent(txn,
-            eventType: 'saved_local',
-            entityType: 'breaks',
-            localId: item.localId,
-            description: 'Видалення збережено на телефоні');
+        await _insertSyncEvent(
+          txn,
+          eventType: 'saved_local',
+          entityType: 'breaks',
+          localId: item.localId,
+          description: 'Видалення збережено на телефоні',
+        );
         return;
       }
       await txn.update(
@@ -382,21 +453,25 @@ class LocalDatabase {
         where: 'local_id=?',
         whereArgs: [item.localId],
       );
+      final mutationId = _uuid.v4();
       await _putPending(
         txn,
         entityType: 'breaks',
         localId: item.localId,
-        serverId: item.serverId,
+        serverId: serverId,
         action: 'delete',
-        mutationId: _uuid.v4(),
-        baseVersion: item.version,
-        data: {'version': item.version},
+        mutationId: mutationId,
+        baseVersion: baseVersion,
+        data: {'version': baseVersion},
       );
-      await _insertSyncEvent(txn,
-          eventType: 'saved_local',
-          entityType: 'breaks',
-          localId: item.localId,
-          description: 'Видалення збережено на телефоні');
+      await _insertSyncEvent(
+        txn,
+        eventType: 'saved_local',
+        entityType: 'breaks',
+        localId: item.localId,
+        operationId: mutationId,
+        description: 'Видалення збережено на телефоні',
+      );
     });
   }
 
@@ -411,6 +486,11 @@ class LocalDatabase {
         limit: 1,
       );
       if (rows.isEmpty || rows.first['remote_json'] == null) return;
+      await txn.delete(
+        'in_flight_changes',
+        where: 'entity_type=? AND local_id=?',
+        whereArgs: ['appointments', localId],
+      );
       final remote = jsonDecode(rows.first['remote_json'] as String) as Map;
       final data = jsonDecode(rows.first['data_json'] as String) as Map;
       final remoteVersion = _asInt(remote['version']) ?? 0;
@@ -447,6 +527,11 @@ class LocalDatabase {
         limit: 1,
       );
       if (rows.isEmpty || rows.first['remote_json'] == null) return;
+      await txn.delete(
+        'in_flight_changes',
+        where: 'entity_type=? AND local_id=?',
+        whereArgs: ['appointments', localId],
+      );
       final remote = jsonDecode(rows.first['remote_json'] as String) as Map;
       final remoteId = _asInt(remote['id']);
       if (remoteId != null) {
@@ -478,6 +563,11 @@ class LocalDatabase {
         limit: 1,
       );
       if (rows.isEmpty || rows.first['remote_json'] == null) return;
+      await txn.delete(
+        'in_flight_changes',
+        where: 'entity_type=? AND local_id=?',
+        whereArgs: ['breaks', localId],
+      );
       final remote = jsonDecode(rows.first['remote_json'] as String) as Map;
       final data = jsonDecode(rows.first['data_json'] as String) as Map;
       final remoteVersion = _asInt(remote['version']) ?? 0;
@@ -514,6 +604,11 @@ class LocalDatabase {
         limit: 1,
       );
       if (rows.isEmpty || rows.first['remote_json'] == null) return;
+      await txn.delete(
+        'in_flight_changes',
+        where: 'entity_type=? AND local_id=?',
+        whereArgs: ['breaks', localId],
+      );
       final remote = jsonDecode(rows.first['remote_json'] as String) as Map;
       final remoteId = _asInt(remote['id']);
       if (remoteId != null) {
@@ -543,6 +638,41 @@ class LocalDatabase {
     );
   }
 
+  /// Freeze the sent payload durably before starting network I/O. An edit made
+  /// during delivery stays in pending_changes; an ambiguous retry resends the
+  /// exact same mutation, not a newer payload with the same local record ID.
+  Future<List<Map<String, Object?>>> preparePushBatch() async {
+    final db = await database;
+    return db.transaction((txn) async {
+      await txn.execute("""
+        DELETE FROM in_flight_changes
+        WHERE NOT EXISTS (
+          SELECT 1 FROM pending_changes AS p
+          WHERE p.entity_type=in_flight_changes.entity_type AND p.local_id=in_flight_changes.local_id
+        )
+      """);
+      await txn.execute("""
+        INSERT OR IGNORE INTO in_flight_changes
+          (entity_type,local_id,server_id,action,mutation_id,base_version,data_json,created_at)
+        SELECT entity_type,local_id,server_id,action,mutation_id,base_version,data_json,created_at
+        FROM pending_changes WHERE COALESCE(error_text,'') = ''
+      """);
+      return txn.query('in_flight_changes', orderBy: 'created_at, local_id');
+    });
+  }
+
+  Future<bool> hasReadyUnsentChanges() async {
+    final db = await database;
+    final rows = await db.rawQuery("""
+      SELECT 1 FROM pending_changes AS p
+      WHERE COALESCE(p.error_text, '') = '' AND NOT EXISTS (
+        SELECT 1 FROM in_flight_changes AS sent
+        WHERE p.entity_type=sent.entity_type AND p.local_id=sent.local_id
+      ) LIMIT 1
+    """);
+    return rows.isNotEmpty;
+  }
+
   /// Returns failed outbox items with human-readable context for diagnostics.
   Future<List<Map<String, Object?>>> failedChanges() async {
     final db = await database;
@@ -558,10 +688,11 @@ class LocalDatabase {
   Future<int> retryFailedChanges() async {
     final db = await database;
     return db.update(
-      'pending_changes',
-      {'error_text': null},
-      where: "COALESCE(error_text, '') <> '' AND remote_json IS NULL",
-    );
+        'pending_changes',
+        {
+          'error_text': null,
+        },
+        where: "COALESCE(error_text, '') <> '' AND remote_json IS NULL");
   }
 
   /// Stores one local sync event; diagnostics must never block a sync operation.
@@ -573,25 +704,33 @@ class LocalDatabase {
   }) async {
     final db = await database;
     try {
-      await db.transaction((txn) => _insertSyncEvent(txn,
+      await db.transaction(
+        (txn) => _insertSyncEvent(
+          txn,
           eventType: eventType,
           entityType: entityType,
           localId: localId,
-          description: description));
+          description: description,
+        ),
+      );
     } catch (_) {
       // Auxiliary diagnostics must not turn a successful data sync into a failure.
     }
   }
 
-  Future<void> _insertSyncEvent(DatabaseExecutor txn,
-      {required String eventType,
-      String? entityType,
-      String? localId,
-      String? description}) async {
+  Future<void> _insertSyncEvent(
+    DatabaseExecutor txn, {
+    required String eventType,
+    String? entityType,
+    String? localId,
+    String? operationId,
+    String? description,
+  }) async {
     await txn.insert('sync_events', {
       'event_type': eventType,
       'entity_type': entityType,
       'local_id': localId,
+      'operation_id': operationId,
       'description': description,
       'created_at': DateTime.now().toUtc().toIso8601String(),
     });
@@ -603,25 +742,29 @@ class LocalDatabase {
 
   /// Adds a compact local audit entry without storing credentials or request bodies.
   Future<String> _scheduleEventLabel(
-      DatabaseExecutor txn, String entityType, String localId) async {
+    DatabaseExecutor txn,
+    String entityType,
+    String localId,
+  ) async {
     final isAppointment = entityType == 'appointments';
     final rows = await txn.query(
       isAppointment ? 'appointments_cache' : 'breaks_cache',
       columns: isAppointment
-          ? ['client_name', 'appt_date', 'start_time']
-          : ['label', 'break_date', 'start_time'],
+          ? ['appt_date', 'start_time']
+          : ['break_date', 'start_time'],
       where: 'local_id=?',
       whereArgs: [localId],
       limit: 1,
     );
     if (rows.isEmpty) return '';
     final row = rows.first;
-    final name = (row[isAppointment ? 'client_name' : 'label'] ?? '').toString();
-    final rawDate = (row[isAppointment ? 'appt_date' : 'break_date'] ?? '').toString();
+    final rawDate =
+        (row[isAppointment ? 'appt_date' : 'break_date'] ?? '').toString();
     final parsedDate = DateTime.tryParse(rawDate);
-    final date = parsedDate == null ? rawDate : DateFormat('dd.MM').format(parsedDate);
+    final date =
+        parsedDate == null ? rawDate : DateFormat('dd.MM').format(parsedDate);
     final time = (row['start_time'] ?? '').toString();
-    return [name, date, time].where((part) => part.isNotEmpty).join(' · ');
+    return [date, time].where((part) => part.isNotEmpty).join(' · ');
   }
 
   Future<List<Map<String, Object?>>> recentSyncEvents({int limit = 50}) async {
@@ -631,8 +774,9 @@ class LocalDatabase {
 
   Future<int> pendingCount() async {
     final db = await database;
-    final rows =
-        await db.rawQuery('SELECT COUNT(1) AS count FROM pending_changes');
+    final rows = await db.rawQuery(
+      'SELECT COUNT(1) AS count FROM pending_changes',
+    );
     return (rows.first['count'] as int?) ?? 0;
   }
 
@@ -645,11 +789,45 @@ class LocalDatabase {
   }
 
   /// Applies push acknowledgements and retains failed items with their reason.
-  Future<void> applyPushResult(Map<String, dynamic> result) async {
+  Future<void> applyPushResult(
+    Map<String, dynamic> result, {
+    List<Map<String, Object?>>? sentBatch,
+  }) async {
     final mappings = result['mappings'] as Map? ?? const {};
     final errors = result['errors'] as List? ?? const [];
     final db = await database;
     await db.transaction((txn) async {
+      Map<String, Object?>? sentFor(String type, String id) {
+        for (final sent in sentBatch ?? const <Map<String, Object?>>[]) {
+          if (sent['entity_type'] == type && sent['local_id'] == id)
+            return sent;
+        }
+        return null;
+      }
+
+      Future<Map<String, Object?>?> currentFor(String type, String id) async {
+        final rows = await txn.query(
+          'pending_changes',
+          where: 'entity_type=? AND local_id=?',
+          whereArgs: [type, id],
+          limit: 1,
+        );
+        return rows.isEmpty ? null : rows.first;
+      }
+
+      Future<void> finishSent(Map<String, Object?>? sent) async {
+        if (sent == null) return;
+        await txn.delete(
+          'in_flight_changes',
+          where: 'entity_type=? AND local_id=? AND mutation_id=?',
+          whereArgs: [
+            sent['entity_type'],
+            sent['local_id'],
+            sent['mutation_id'],
+          ],
+        );
+      }
+
       for (final error in errors.whereType<Map>()) {
         final rawType = error['type']?.toString() ?? '';
         final entityType = rawType == 'appointment'
@@ -660,6 +838,34 @@ class LocalDatabase {
         final type = _tableForType(entityType);
         final localId = error['local_id']?.toString();
         if (type == null || localId == null) continue;
+        final sent = sentFor(entityType, localId);
+        final current = await currentFor(entityType, localId);
+        if (sentBatch != null && sent == null) continue;
+        await finishSent(sent);
+        if (sent != null && current?['mutation_id'] != sent['mutation_id']) {
+          // A definite rejection of an unconfirmed create leaves nothing to delete.
+          if (sent['action'] == 'create' &&
+              current?['action'] == 'delete' &&
+              current?['server_id'] == null &&
+              const [
+                400,
+                403,
+                409,
+                422,
+              ].contains(_asInt(error['status_code']))) {
+            await txn.delete(
+              '${type}_cache',
+              where: 'local_id=?',
+              whereArgs: [localId],
+            );
+            await txn.delete(
+              'pending_changes',
+              where: 'entity_type=? AND local_id=?',
+              whereArgs: [entityType, localId],
+            );
+          }
+          continue;
+        }
         final context = await _scheduleEventLabel(txn, entityType, localId);
         final detail = error['detail']?.toString() ?? 'Помилка синхронізації';
         await txn.update(
@@ -668,11 +874,17 @@ class LocalDatabase {
           where: 'entity_type=? AND local_id=?',
           whereArgs: [entityType, localId],
         );
-        await _insertSyncEvent(txn,
-            eventType: 'failed',
-            entityType: entityType,
-            localId: localId,
-            description: [context, detail].where((part) => part.isNotEmpty).join(' · '));
+        await _insertSyncEvent(
+          txn,
+          eventType: 'failed',
+          entityType: entityType,
+          localId: localId,
+          operationId: sent?['mutation_id']?.toString(),
+          description: [
+            context,
+            detail,
+          ].where((part) => part.isNotEmpty).join(' · '),
+        );
       }
       for (final entry in mappings.entries) {
         final entityType = entry.key.toString();
@@ -683,13 +895,59 @@ class LocalDatabase {
           if (localId == null) continue;
           final serverId = _asInt(mapping['server_id']);
           final serverVersion = _asInt(mapping['server_version']);
+          final sent = sentFor(entityType, localId);
+          final current = await currentFor(entityType, localId);
+          if (sentBatch != null && (sent == null || serverId == null)) continue;
+          await finishSent(sent);
+          if (sent != null && current == null) continue;
+          if (sent != null && current?['mutation_id'] != sent['mutation_id']) {
+            final newer = current!;
+            final action = newer['action'];
+            final expected = sent['action'] == 'create'
+                ? 1
+                : (_asInt(sent['base_version']) ?? 0) + 1;
+            // Do not silently rebase on a different writer's newer version.
+            final canRebase =
+                serverVersion != null && serverVersion == expected;
+            final data = jsonDecode(newer['data_json'] as String) as Map;
+            data['version'] = expected;
+            await txn.update(
+              '${table}_cache',
+              {'server_id': serverId, 'version': expected},
+              where: 'local_id=?',
+              whereArgs: [localId],
+            );
+            await txn.update(
+              'pending_changes',
+              {
+                'server_id': serverId,
+                'action': action == 'create' ? 'update' : action,
+                'base_version': expected,
+                'data_json': jsonEncode(data),
+                if (!canRebase)
+                  'error_text': 'Потрібно звірити версію із сервером',
+              },
+              where: 'entity_type=? AND local_id=?',
+              whereArgs: [entityType, localId],
+            );
+            await _insertSyncEvent(
+              txn,
+              eventType: 'synced',
+              entityType: entityType,
+              localId: localId,
+              operationId: sent['mutation_id']?.toString(),
+              description:
+                  'Сервер підтвердив попередню зміну; новіша лишилася в черзі',
+            );
+            continue;
+          }
           final context = await _scheduleEventLabel(txn, entityType, localId);
           if (serverId != null) {
             await txn.update(
               '${table}_cache',
               {
                 'server_id': serverId,
-                if (serverVersion != null) 'version': serverVersion
+                if (serverVersion != null) 'version': serverVersion,
               },
               where: 'local_id=?',
               whereArgs: [localId],
@@ -700,13 +958,16 @@ class LocalDatabase {
             where: 'entity_type=? AND local_id=?',
             whereArgs: [entityType, localId],
           );
-          await _insertSyncEvent(txn,
-              eventType: 'synced',
-              entityType: entityType,
-              localId: localId,
-              description: context.isEmpty
-                  ? 'Підтверджено сервером'
-                  : '$context · синхронізовано');
+          await _insertSyncEvent(
+            txn,
+            eventType: 'synced',
+            entityType: entityType,
+            localId: localId,
+            operationId: sent?['mutation_id']?.toString(),
+            description: context.isEmpty
+                ? 'Підтверджено сервером'
+                : '$context · синхронізовано',
+          );
         }
       }
     });
@@ -715,10 +976,12 @@ class LocalDatabase {
   Future<void> setMeta(String key, String value) async {
     final db = await database;
     await db.insert(
-      'sync_meta',
-      {'key': key, 'value': value},
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+        'sync_meta',
+        {
+          'key': key,
+          'value': value,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   Future<String?> accountScope() => getMeta('account_scope');
@@ -754,8 +1017,12 @@ class LocalDatabase {
         ]) {
           await txn.delete(table);
         }
-        await txn
-            .delete('sync_meta', where: 'key=?', whereArgs: ['last_sync_at']);
+        await txn.delete('in_flight_changes');
+        await txn.delete(
+          'sync_meta',
+          where: 'key=?',
+          whereArgs: ['last_sync_at'],
+        );
       }
       await _putMeta(txn, 'account_scope', scope);
       await _putMeta(txn, 'account_role', role);
@@ -766,10 +1033,7 @@ class LocalDatabase {
   Future<Map<String, Object?>> accountProfile() async {
     final role = await getMeta('account_role');
     final master = await getMeta('account_master_id');
-    return {
-      'role': role ?? '',
-      'master_id': _asInt(master),
-    };
+    return {'role': role ?? '', 'master_id': _asInt(master)};
   }
 
   Future<String?> getMeta(String key) async {
@@ -820,19 +1084,26 @@ class LocalDatabase {
     await _createReferenceTables(db);
     await _createScheduleTables(db);
     await _createOutbox(db);
+    await _createInFlight(db);
     await _createMeta(db);
     await _createSyncEvents(db);
   }
 
   Future<void> _upgradeSchema(
-      Database db, int oldVersion, int newVersion) async {
+    Database db,
+    int oldVersion,
+    int newVersion,
+  ) async {
     if (oldVersion < 2) {
       await db.execute(
-          'ALTER TABLE services_cache ADD COLUMN duration_min INTEGER');
-      await db
-          .execute('ALTER TABLE services_cache ADD COLUMN price_cents INTEGER');
+        'ALTER TABLE services_cache ADD COLUMN duration_min INTEGER',
+      );
       await db.execute(
-          'ALTER TABLE appointments_cache RENAME TO appointments_cache_v1');
+        'ALTER TABLE services_cache ADD COLUMN price_cents INTEGER',
+      );
+      await db.execute(
+        'ALTER TABLE appointments_cache RENAME TO appointments_cache_v1',
+      );
       await db.execute('ALTER TABLE breaks_cache RENAME TO breaks_cache_v1');
       await _createScheduleTables(db);
       await db.execute('''
@@ -862,6 +1133,14 @@ class LocalDatabase {
       await _createOutbox(db);
     }
     if (oldVersion < 3) await _createSyncEvents(db);
+    if (oldVersion < 4) {
+      await _createInFlight(db);
+      if (oldVersion >= 3) {
+        await db.execute(
+          'ALTER TABLE sync_events ADD COLUMN operation_id TEXT',
+        );
+      }
+    }
   }
 
   Future<void> _createSyncEvents(DatabaseExecutor db) async {
@@ -871,6 +1150,7 @@ class LocalDatabase {
         event_type TEXT NOT NULL,
         entity_type TEXT,
         local_id TEXT,
+        operation_id TEXT,
         description TEXT,
         created_at TEXT NOT NULL
       )
@@ -948,6 +1228,17 @@ class LocalDatabase {
     ''');
   }
 
+  Future<void> _createInFlight(DatabaseExecutor db) async {
+    await db.execute("""
+      CREATE TABLE IF NOT EXISTS in_flight_changes (
+        entity_type TEXT NOT NULL, local_id TEXT NOT NULL, server_id INTEGER,
+        action TEXT NOT NULL, mutation_id TEXT NOT NULL, base_version INTEGER,
+        data_json TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY(entity_type, local_id)
+      )
+    """);
+  }
+
   Future<void> _createMeta(DatabaseExecutor db) async {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS sync_meta (key TEXT PRIMARY KEY, value TEXT)
@@ -956,10 +1247,12 @@ class LocalDatabase {
 
   Future<void> _putMeta(DatabaseExecutor db, String key, String value) async {
     await db.insert(
-      'sync_meta',
-      {'key': key, 'value': value},
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+        'sync_meta',
+        {
+          'key': key,
+          'value': value,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   Future<void> _upsertReferenceRows(
@@ -970,8 +1263,11 @@ class LocalDatabase {
     for (final row in (input as List? ?? const []).whereType<Map>()) {
       final mapped = _mapReferenceRow(table, row);
       if (mapped['server_id'] == null) continue;
-      await db.insert(table, mapped,
-          conflictAlgorithm: ConflictAlgorithm.replace);
+      await db.insert(
+        table,
+        mapped,
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
     }
   }
 
@@ -1022,7 +1318,9 @@ class LocalDatabase {
   }
 
   Map<String, Object?> _mapReferenceRow(
-      String table, Map<dynamic, dynamic> row) {
+    String table,
+    Map<dynamic, dynamic> row,
+  ) {
     final id = _asInt(row['id']);
     switch (table) {
       case 'masters_cache':
@@ -1090,8 +1388,9 @@ class LocalDatabase {
         'client_name': row['client_name'] ?? '',
         'phone': row['phone'] ?? '',
         'service': row['service'] ?? '',
-        'service_ids':
-            jsonEncode(serviceIds.map(_asInt).whereType<int>().toList()),
+        'service_ids': jsonEncode(
+          serviceIds.map(_asInt).whereType<int>().toList(),
+        ),
         'appt_date': row['appt_date'],
         'start_time': row['start_time'],
         'duration_min': _asInt(row['duration_min']) ?? 60,
@@ -1118,6 +1417,22 @@ class LocalDatabase {
     };
   }
 
+  Future<(int?, int?)> _knownServerBooking(
+    DatabaseExecutor db,
+    String table,
+    String localId,
+  ) async {
+    final rows = await db.query(
+      table,
+      columns: ['server_id', 'version'],
+      where: 'local_id=?',
+      whereArgs: [localId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return (null, null);
+    return (_asInt(rows.first['server_id']), _asInt(rows.first['version']));
+  }
+
   Future<void> _putPending(
     DatabaseExecutor txn, {
     required String entityType,
@@ -1129,21 +1444,20 @@ class LocalDatabase {
     required Map<String, Object?> data,
   }) async {
     await txn.insert(
-      'pending_changes',
-      {
-        'entity_type': entityType,
-        'local_id': localId,
-        'server_id': serverId,
-        'action': action,
-        'mutation_id': mutationId,
-        'base_version': baseVersion,
-        'data_json': jsonEncode(data),
-        'error_text': null,
-        'remote_json': null,
-        'created_at': DateTime.now().toUtc().toIso8601String(),
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+        'pending_changes',
+        {
+          'entity_type': entityType,
+          'local_id': localId,
+          'server_id': serverId,
+          'action': action,
+          'mutation_id': mutationId,
+          'base_version': baseVersion,
+          'data_json': jsonEncode(data),
+          'error_text': null,
+          'remote_json': null,
+          'created_at': DateTime.now().toUtc().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   String? _tableForType(String type) {

@@ -3,12 +3,14 @@ Cosmo — розклад косметологічного кабінету
 Запуск: uvicorn main:app --reload
 """
 
-import json, hashlib, secrets, os, re, sqlite3, threading, urllib.request, urllib.error
+import json, hashlib, logging, secrets, os, re, sqlite3, threading, urllib.request, urllib.error
 import uuid as uuid_lib
 from datetime import date, datetime, timedelta
-from fastapi import FastAPI, HTTPException, Request, Response, Cookie, Depends
+from fastapi import FastAPI, HTTPException, Request, Response, Cookie, Depends, Query
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from appointment_audit import (audit_context, get_audit_page, install_appointment_audit,
+                               public_appointment, record_sync_conflict, render_audit_page)
 from body_module import install_body_module
 from withings_module import install_withings_module
 from pydantic import BaseModel
@@ -68,13 +70,12 @@ def turso(sql: str, params=None):
     cols = [c['name'] for c in result['cols']]
     return [dict(zip(cols, [v.get('value') for v in row])) for row in result['rows']]
 
-def turso_exec(sql: str, params=None):
-    """Execute and return lastInsertRowid."""
+def turso_exec(sql: str, params=None, *, return_rows=False):
+    """Execute, returning lastInsertRowid or all explicit RETURNING rows."""
     if DEMO_MODE:
-        with _demo_lock:
+        with _demo_lock, _demo_db:
             cursor = _demo_db.execute(sql, params or [])
-            _demo_db.commit()
-            return cursor.lastrowid
+            return [dict(row) for row in cursor.fetchall()] if return_rows else cursor.lastrowid
     stmt = {'sql': sql}
     if params:
         args = []
@@ -96,7 +97,11 @@ def turso_exec(sql: str, params=None):
     )
     with urllib.request.urlopen(req) as r:
         data = json.load(r)
-    return data['results'][0]['response']['result'].get('lastInsertRowid')
+    result = data['results'][0]['response']['result']
+    if return_rows:
+        cols = [c['name'] for c in result['cols']]
+        return [dict(zip(cols, [v.get('value') for v in row])) for row in result['rows']]
+    return result.get('lastInsertRowid')
 
 def turso_batch(statements):
     """Execute multiple SQL statements in one request."""
@@ -293,6 +298,7 @@ def init_db():
     except Exception:
         # Do not prevent the application from starting on a partially migrated DB.
         pass
+    install_appointment_audit(turso, turso_exec)
     # Default role templates
     tpl_rows = turso("SELECT COUNT(*) as cnt FROM role_templates")
     if int(tpl_rows[0]["cnt"]) == 0:
@@ -507,7 +513,7 @@ def appointment_services_by_appointment(appointment_ids: list[int]) -> dict[int,
 
 def appointment_response(r: dict) -> dict:
     data = {
-        **r,
+        **public_appointment(r),
         'id': int(r['id']),
         'master_id': int(r['master_id']),
         'duration_min': int(r['duration_min']),
@@ -608,7 +614,7 @@ def sync_appointments(where_sql="", params=None, master_id=None):
     services_by_appointment = appointment_services_by_appointment([int(row["id"]) for row in rows])
     result = []
     for row in rows:
-        item = sync_row(row, ["master_id", "duration_min", "client_id"])
+        item = sync_row(public_appointment(row), ["master_id", "duration_min", "client_id"])
         item["services"] = services_by_appointment.get(int(row["id"]), [])
         item["service_ids"] = [s["service_id"] for s in item["services"] if s["service_id"] is not None]
         result.append(item)
@@ -693,8 +699,11 @@ def update_master(master_id: int, m: MasterIn, sess=Depends(require_admin)):
 def delete_master(master_id: int, sess=Depends(require_admin)):
     timestamp = "datetime('now')"
     turso_exec(
-        f"UPDATE appointments SET deleted_at={timestamp},updated_at={timestamp},version=COALESCE(version,1)+1,last_mutation_id='' WHERE master_id=? AND deleted_at IS NULL",
-        [master_id],
+        f"""UPDATE appointments SET deleted_at={timestamp},updated_at={timestamp},
+            version=COALESCE(version,1)+1,last_mutation_id='',
+            audit_source=?,audit_actor_role=?,audit_actor_profile_id=?
+            WHERE master_id=? AND deleted_at IS NULL""",
+        [*audit_context("web", sess), master_id],
     )
     turso_exec(
         f"UPDATE breaks SET deleted_at={timestamp},updated_at={timestamp},version=COALESCE(version,1)+1,last_mutation_id='' WHERE master_id=? AND deleted_at IS NULL",
@@ -891,9 +900,9 @@ def create_appointment(a: AppointmentIn, token: str = Cookie(default=None)):
     # ─────────────────────────────────────────────────────────────────────
     status = a.status or "scheduled"
     appointment_id = turso_exec(
-        "INSERT INTO appointments (master_id,client_name,phone,service,appt_date,start_time,duration_min,notes,client_id,status,uuid,updated_at,deleted_at,version,last_mutation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,datetime('now'),NULL,1,'')",
+        "INSERT INTO appointments (master_id,client_name,phone,service,appt_date,start_time,duration_min,notes,client_id,status,uuid,updated_at,deleted_at,version,last_mutation_id,audit_source,audit_actor_role,audit_actor_profile_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,datetime('now'),NULL,1,'',?,?,?)",
         [a.master_id, a.client_name, phone, service_label, a.appt_date, a.start_time,
-         a.duration_min, a.notes, client_id, status, str(uuid_lib.uuid4())]
+         a.duration_min, a.notes, client_id, status, str(uuid_lib.uuid4()), *audit_context("web", sess)]
     )
     appointment_id = int(appointment_id) if appointment_id is not None else None
     if appointment_id:
@@ -933,8 +942,8 @@ def update_appointment(appt_id: int, a: AppointmentUpdate, token: str = Cookie(d
     else:
         selected_services = appointment_service_rows(appt_id)
     check_appointment_conflicts(int(data["master_id"]), data["appt_date"], data["start_time"], int(data["duration_min"]), appt_id)
-    turso_exec("UPDATE appointments SET client_name=?,service=?,appt_date=?,start_time=?,duration_min=?,notes=?,status=?,updated_at=datetime('now'),version=COALESCE(version,1)+1,last_mutation_id='' WHERE id=?",
-              [data["client_name"], data["service"], data["appt_date"], data["start_time"], data["duration_min"], data["notes"], data["status"], appt_id])
+    turso_exec("UPDATE appointments SET client_name=?,service=?,appt_date=?,start_time=?,duration_min=?,notes=?,status=?,updated_at=datetime('now'),version=COALESCE(version,1)+1,last_mutation_id='',audit_source=?,audit_actor_role=?,audit_actor_profile_id=? WHERE id=?",
+              [data["client_name"], data["service"], data["appt_date"], data["start_time"], data["duration_min"], data["notes"], data["status"], *audit_context("web", sess), appt_id])
     if service_ids is not None or "service" in update_data:
         replace_appointment_services(appt_id, [
             {"id": row.get("service_id"), "name": row.get("service_name"), "price_cents": row.get("price_cents"), "duration_min": row.get("duration_min")}
@@ -958,8 +967,8 @@ def delete_appointment(appt_id: int, token: str = Cookie(default=None)):
         if not perms['can_edit_others'] and int(existing['master_id']) != sess['master_id']:
             raise HTTPException(403, "Можна видаляти лише свої записи")
     turso_exec(
-        "UPDATE appointments SET deleted_at=datetime('now'),updated_at=datetime('now'),version=COALESCE(version,1)+1,last_mutation_id='' WHERE id=?",
-        [appt_id],
+        "UPDATE appointments SET deleted_at=datetime('now'),updated_at=datetime('now'),version=COALESCE(version,1)+1,last_mutation_id='',audit_source=?,audit_actor_role=?,audit_actor_profile_id=? WHERE id=? AND deleted_at IS NULL",
+        [*audit_context("web", sess), appt_id],
     )
     return {"ok": True}
 
@@ -1185,7 +1194,7 @@ def get_client_history(client_id: int, token: str = Cookie(default=None)):
         [client_id]
     )
     return [{
-        **r,
+        **public_appointment(r),
         'id': int(r['id']),
         'master_id': int(r['master_id']),
         'duration_min': int(r['duration_min']),
@@ -1328,10 +1337,13 @@ def push_create_appointment(item: SyncPushItem, sess: dict):
     check_appointment_conflicts(master_id, data.get("appt_date"), data.get("start_time"), duration_min)
     selected_services, service_label = resolve_services(data.get("service_ids") or [], data.get("service") or "")
     client_id = ensure_push_client(data)
-    rid = turso_exec(
+    uuid_value = client_uuid or str(uuid_lib.uuid4())
+    inserted = turso_exec(
         """INSERT INTO appointments
-           (master_id,client_name,phone,service,appt_date,start_time,duration_min,notes,client_id,status,uuid,updated_at,deleted_at,version,last_mutation_id)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,datetime('now'),NULL,1,?)""",
+           (master_id,client_name,phone,service,appt_date,start_time,duration_min,notes,client_id,status,uuid,
+            updated_at,deleted_at,version,last_mutation_id,audit_source,audit_actor_role,audit_actor_profile_id)
+           SELECT ?,?,?,?,?,?,?,?,?,?,?,datetime('now'),NULL,1,?,?,?,?
+           WHERE NOT EXISTS (SELECT 1 FROM appointments WHERE uuid=?) RETURNING id""",
         [
             master_id,
             data.get("client_name") or "",
@@ -1343,12 +1355,22 @@ def push_create_appointment(item: SyncPushItem, sess: dict):
             data.get("notes") or "",
             client_id,
             data.get("status") or "scheduled",
-            data.get("uuid") or str(uuid_lib.uuid4()),
+            uuid_value,
             push_mutation_id(item),
+            *audit_context("mobile", sess),
+            uuid_value,
         ],
+        return_rows=True,
     )
-    replace_appointment_services(int(rid), selected_services, service_label)
-    return int(rid)
+    if not inserted:
+        # The SQL check also handles two concurrent retries of the same create.
+        existing = turso("SELECT id, master_id FROM appointments WHERE uuid=? ORDER BY id LIMIT 1", [uuid_value])
+        if not existing or int(existing[0]["master_id"]) != master_id:
+            raise HTTPException(409, "UUID запису вже використовується")
+        return int(existing[0]["id"])
+    appointment_id = int(inserted[0]["id"])
+    replace_appointment_services(appointment_id, selected_services, service_label)
+    return appointment_id
 
 def push_update_appointment(item: SyncPushItem, sess: dict):
     server_id = push_item_server_id(item)
@@ -1375,11 +1397,12 @@ def push_update_appointment(item: SyncPushItem, sess: dict):
     else:
         selected_services = [{"id": row.get("service_id"), "name": row.get("service_name"), "price_cents": row.get("price_cents"), "duration_min": row.get("duration_min")} for row in appointment_service_rows(server_id)]
         service_label = existing.get("service") or ""
-    turso_exec(
+    updated = turso_exec(
         """UPDATE appointments
            SET master_id=?,client_name=?,phone=?,service=?,appt_date=?,start_time=?,duration_min=?,notes=?,client_id=?,status=?,
-               updated_at=datetime('now'),deleted_at=NULL,version=COALESCE(version,1)+1,last_mutation_id=?
-           WHERE id=?""",
+               updated_at=datetime('now'),deleted_at=NULL,version=COALESCE(version,1)+1,last_mutation_id=?,
+               audit_source=?,audit_actor_role=?,audit_actor_profile_id=?
+           WHERE id=? AND COALESCE(version,1)=? RETURNING id""",
         [
             master_id,
             data.get("client_name") or "",
@@ -1392,9 +1415,20 @@ def push_update_appointment(item: SyncPushItem, sess: dict):
             client_id,
             data.get("status") or "scheduled",
             mutation_id,
+            *audit_context("mobile", sess),
             server_id,
+            int(existing.get("version") or 1),
         ],
+        return_rows=True,
     )
+    if not updated:
+        current = turso("SELECT master_id,last_mutation_id FROM appointments WHERE id=?", [server_id])
+        if not current:
+            raise HTTPException(404, "Appointment not found")
+        ensure_can_edit_master(int(current[0]["master_id"]), sess)
+        if mutation_id and current[0].get("last_mutation_id") == mutation_id:
+            return server_id
+        raise HTTPException(409, "Запис змінено на іншому пристрої")
     if has_service_update:
         replace_appointment_services(server_id, selected_services, service_label)
     return server_id
@@ -1411,10 +1445,20 @@ def push_delete_appointment(item: SyncPushItem, sess: dict):
     if mutation_id and rows[0].get("last_mutation_id") == mutation_id:
         return server_id
     check_push_base_version(rows[0], item, "Запис")
-    turso_exec(
-        "UPDATE appointments SET deleted_at=datetime('now'),updated_at=datetime('now'),version=COALESCE(version,1)+1,last_mutation_id=? WHERE id=?",
-        [mutation_id, server_id],
+    deleted = turso_exec(
+        """UPDATE appointments SET deleted_at=datetime('now'),updated_at=datetime('now'),
+               version=COALESCE(version,1)+1,last_mutation_id=?,
+               audit_source=?,audit_actor_role=?,audit_actor_profile_id=?
+           WHERE id=? AND deleted_at IS NULL AND COALESCE(version,1)=? RETURNING id""",
+        [mutation_id, *audit_context("mobile", sess), server_id, int(rows[0].get("version") or 1)],
+        return_rows=True,
     )
+    if not deleted:
+        current = turso("SELECT master_id,deleted_at FROM appointments WHERE id=?", [server_id])
+        if current:
+            ensure_can_edit_master(int(current[0]["master_id"]), sess)
+            if not current[0]["deleted_at"]:
+                raise HTTPException(409, "Запис змінено на іншому пристрої")
     return server_id
 
 def push_create_break(item: SyncPushItem, sess: dict):
@@ -1544,6 +1588,13 @@ def sync_push(payload: SyncPushIn, sess=Depends(require_auth)):
                 "action": action,
             })
         except HTTPException as exc:
+            if exc.status_code == 409:
+                try:
+                    record_sync_conflict(turso_exec, push_item_server_id(item), action, sess)
+                except Exception:
+                    # A diagnostic failure must not alter the conflict response
+                    # or prevent remaining offline mutations in the batch.
+                    logging.getLogger(__name__).warning("Could not record an appointment sync conflict")
             errors.append({
                 "type": "appointment",
                 "index": index,
@@ -1603,7 +1654,7 @@ def server_backup_payload():
     return {
         "created_at": server_time_value(),
         "tables": {
-            "appointments": turso("SELECT * FROM appointments ORDER BY id"),
+            "appointments": [public_appointment(row) for row in turso("SELECT * FROM appointments ORDER BY id")],
             "clients": turso("SELECT * FROM clients ORDER BY id"),
             "services": turso("SELECT * FROM services ORDER BY id"),
             "appointment_services": turso("SELECT * FROM appointment_services ORDER BY appointment_id, sort_order"),
@@ -1838,6 +1889,23 @@ def index(token: str = Cookie(default=None)):
         return RedirectResponse("/master")
     return ADMIN_HTML
 
+_AUDIT_HEADERS = {"Cache-Control": "no-store, private", "Referrer-Policy": "no-referrer"}
+
+@app.get("/api/admin/appointment-audit")
+def appointment_audit_api(
+    before_id: Optional[int] = Query(default=None, gt=0),
+    limit: int = Query(default=50, ge=1, le=100),
+    sess=Depends(require_admin),
+):
+    return JSONResponse(get_audit_page(turso, before_id, limit), headers=_AUDIT_HEADERS)
+
+@app.get("/admin/appointment-audit", response_class=HTMLResponse)
+def appointment_audit_page(
+    before_id: Optional[int] = Query(default=None, gt=0),
+    sess=Depends(require_admin),
+):
+    return HTMLResponse(render_audit_page(get_audit_page(turso, before_id, 50)), headers=_AUDIT_HEADERS)
+
 @app.get("/master", response_class=HTMLResponse)
 def master_page(token: str = Cookie(default=None)):
     sess = get_session(token)
@@ -2020,6 +2088,7 @@ h1{font-family:var(--font-head);font-size:22px;font-weight:800;margin-bottom:6px
 <div class="topbar">
   <span class="topbar-logo">Body Balance</span>
   <div class="spacer"></div>
+  <a class="body-link" href="/admin/appointment-audit">Журнал записів</a>
   <a class="body-link" href="/body">Вимірювання</a>
   <span class="role-badge">Адмін</span>
   <button class="logout-btn" onclick="doLogout()">Вийти</button>

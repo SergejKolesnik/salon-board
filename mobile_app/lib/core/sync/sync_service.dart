@@ -25,6 +25,7 @@ class SyncService {
   Timer? _retryTimer;
   Duration _retryDelay = const Duration(seconds: 15);
   Future<void>? _activeSync;
+  bool _syncAgain = false;
   bool _wasOnline = false;
 
   final ValueNotifier<SyncStatus> status = ValueNotifier(
@@ -124,12 +125,22 @@ class SyncService {
 
   Future<void> syncNow() {
     final active = _activeSync;
-    if (active != null) return active;
+    if (active != null) {
+      _syncAgain = true;
+      return active;
+    }
     _retryTimer?.cancel();
     _retryTimer = null;
-    final future = _runSync();
+    final future = _runQueuedSync().whenComplete(() => _activeSync = null);
     _activeSync = future;
-    return future.whenComplete(() => _activeSync = null);
+    return future;
+  }
+
+  Future<void> _runQueuedSync() async {
+    do {
+      _syncAgain = false;
+      await _runSync();
+    } while (_syncAgain && status.value.isOnline && _retryTimer == null);
   }
 
   /// Retries server-rejected changes that do not have an unresolved conflict.
@@ -157,10 +168,11 @@ class SyncService {
     );
     var pushedCount = 0;
     try {
-      final pending = await _database.pendingChanges();
+      final pending = await _database.preparePushBatch();
       if (pending.isNotEmpty) {
         final pushResult = await _apiClient.push(pending);
-        await _database.applyPushResult(pushResult);
+        await _database.applyPushResult(pushResult, sentBatch: pending);
+        if (await _database.hasReadyUnsentChanges()) _syncAgain = true;
         pushedCount = ((pushResult['mappings'] as Map?)?.values ?? const [])
             .whereType<List>()
             .fold<int>(0, (sum, values) => sum + values.length);
@@ -241,7 +253,8 @@ class SyncService {
                 ? syncErrorMessage
                 : 'Збій синхронізації: ${_describeSyncError(displayError)}; локальні дані збережені',
       );
-      if (!isUnauthorized && !isQueuedMutationConflict &&
+      if (!isUnauthorized &&
+          !isQueuedMutationConflict &&
           _isTransientSyncError(displayError)) {
         _scheduleSyncRetry();
       }
@@ -256,10 +269,8 @@ class SyncService {
     );
   }
 
-  Future<(int, int)> _readQueueCounts() async => (
-        await _database.pendingCount(),
-        await _database.failedCount(),
-      );
+  Future<(int, int)> _readQueueCounts() async =>
+      (await _database.pendingCount(), await _database.failedCount());
 
   bool _isTransientSyncError(Object error) {
     if (error is! DioException) return false;
@@ -271,7 +282,8 @@ class SyncService {
       DioExceptionType.connectionTimeout ||
       DioExceptionType.sendTimeout ||
       DioExceptionType.receiveTimeout ||
-      DioExceptionType.connectionError => true,
+      DioExceptionType.connectionError =>
+        true,
       _ => false,
     };
   }
@@ -290,9 +302,11 @@ class SyncService {
         };
       }
       return switch (error.type) {
-        DioExceptionType.connectionTimeout => 'час з’єднання із сервером вичерпано',
+        DioExceptionType.connectionTimeout =>
+          'час з’єднання із сервером вичерпано',
         DioExceptionType.sendTimeout => 'не вдалося вчасно надіслати запит',
-        DioExceptionType.receiveTimeout => 'сервер не відповів упродовж 90 секунд',
+        DioExceptionType.receiveTimeout =>
+          'сервер не відповів упродовж 90 секунд',
         DioExceptionType.connectionError => 'немає з’єднання із сервером',
         _ => 'мережевий збій (${error.type.name})',
       };
@@ -322,8 +336,9 @@ class SyncService {
   Future<void> _initConnectivity() async {
     final initial = await _connectivity.checkConnectivity();
     _setConnectivity(initial);
-    _connectivitySub =
-        _connectivity.onConnectivityChanged.listen(_setConnectivity);
+    _connectivitySub = _connectivity.onConnectivityChanged.listen(
+      _setConnectivity,
+    );
   }
 
   void _setConnectivity(List<ConnectivityResult> results) {

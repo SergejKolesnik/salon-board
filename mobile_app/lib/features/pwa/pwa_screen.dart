@@ -8,25 +8,34 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/api/api_client.dart';
 import '../../core/sync/sync_service.dart';
+import '../calendar/calendar_screen.dart';
 import '../diagnostics/sync_diagnostics_screen.dart';
 import '../updates/mobile_update_service.dart';
 import 'pwa_bridge.dart';
 
-/// Shows the existing Body Balance PWA inside the Android application.
+/// Hosts the local calendar and updater; the PWA is an optional online screen.
 class PwaScreen extends StatefulWidget {
-  const PwaScreen({required this.apiClient, required this.syncService, super.key});
+  const PwaScreen({
+    required this.apiClient,
+    required this.syncService,
+    this.webOnly = false,
+    super.key,
+  });
 
   final ApiClient apiClient;
   final SyncService syncService;
+  final bool webOnly;
 
   @override
   State<PwaScreen> createState() => _PwaScreenState();
 }
 
 class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
-  final WebViewCookieManager _cookies = WebViewCookieManager();
+  late final WebViewCookieManager _cookies = WebViewCookieManager();
   final MobileUpdateService _updates = MobileUpdateService();
-  static const MethodChannel _updateChannel = MethodChannel('salon_board/updates');
+  static const MethodChannel _updateChannel = MethodChannel(
+    'salon_board/updates',
+  );
   WebViewController? _controller;
   String? _error;
   bool _loading = true;
@@ -41,23 +50,28 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    widget.syncService.status.addListener(_onSyncStatusChanged);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_checkForUpdate());
-    });
-    unawaited(_open());
+    if (widget.webOnly) {
+      widget.syncService.status.addListener(_onSyncStatusChanged);
+      unawaited(_open());
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_checkForUpdate());
+      });
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    widget.syncService.status.removeListener(_onSyncStatusChanged);
+    if (widget.webOnly) {
+      widget.syncService.status.removeListener(_onSyncStatusChanged);
+    }
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && _controller != null) {
+    if (!widget.webOnly && state == AppLifecycleState.resumed) {
       unawaited(_onAppResumed());
     }
   }
@@ -65,9 +79,13 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
   Future<void> _onAppResumed() async {
     if (_waitingForInstallPermission) {
       _waitingForInstallPermission = false;
-      final allowed = await _updateChannel.invokeMethod<bool>('canInstallPackages') ?? false;
+      final allowed =
+          await _updateChannel.invokeMethod<bool>('canInstallPackages') ??
+              false;
       if (!allowed) {
-        _showUpdateMessage('Дозвіл на встановлення APK не надано. Оновлення можна повторити з меню.');
+        _showUpdateMessage(
+          'Дозвіл на встановлення APK не надано. Оновлення можна повторити з меню.',
+        );
         return;
       }
     }
@@ -87,7 +105,9 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
             context: context,
             builder: (context) => AlertDialog(
               title: const Text('Доступне оновлення'),
-              content: Text('Версія ${update.versionName} готова до встановлення.'),
+              content: Text(
+                'Версія ${update.versionName} готова до встановлення.',
+              ),
               actions: [
                 TextButton(
                   onPressed: () => Navigator.pop(context, false),
@@ -114,23 +134,34 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
 
   Future<void> _downloadAndInstall(MobileUpdate update) async {
     if (!mounted) return;
-    final canInstall = await _updateChannel.invokeMethod<bool>('canInstallPackages') ?? false;
+    final canInstall =
+        await _updateChannel.invokeMethod<bool>('canInstallPackages') ?? false;
     if (!canInstall) {
       final openSettings = await showDialog<bool>(
             context: context,
             builder: (context) => AlertDialog(
               title: const Text('Дозвіл Android'),
-              content: const Text('Дозвольте Body Balance CRM встановлювати оновлення в системних налаштуваннях.'),
+              content: const Text(
+                'Дозвольте Body Balance CRM встановлювати оновлення в системних налаштуваннях.',
+              ),
               actions: [
-                TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Пізніше')),
-                FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Налаштування')),
+                TextButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: const Text('Пізніше'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  child: const Text('Налаштування'),
+                ),
               ],
             ),
           ) ??
           false;
       if (openSettings) {
         _waitingForInstallPermission = true;
-        await _updateChannel.invokeMethod<void>('openInstallPermissionSettings');
+        await _updateChannel.invokeMethod<void>(
+          'openInstallPermissionSettings',
+        );
       }
       return;
     }
@@ -139,11 +170,13 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
       context: context,
       barrierDismissible: false,
       builder: (_) => const AlertDialog(
-        content: Row(children: [
-          CircularProgressIndicator(),
-          SizedBox(width: 20),
-          Expanded(child: Text('Завантажую оновлення…')),
-        ]),
+        content: Row(
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(width: 20),
+            Expanded(child: Text('Завантажую оновлення…')),
+          ],
+        ),
       ),
     );
     try {
@@ -156,12 +189,17 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
         type: 'application/vnd.android.package-archive',
       );
       if (result.type != ResultType.done && mounted) {
-        _showUpdateMessage('Android не відкрив встановлювач. Спробуйте ще раз з меню «Оновити APK».');
+        _showUpdateMessage(
+          'Android не відкрив встановлювач. Спробуйте ще раз з меню «Оновити APK».',
+        );
       }
     } catch (_) {
       if (mounted) {
-        if (progressDialogOpen) Navigator.of(context, rootNavigator: true).maybePop();
-        _showUpdateMessage('Не вдалося завантажити оновлення. Ваші записи не змінено.');
+        if (progressDialogOpen)
+          Navigator.of(context, rootNavigator: true).maybePop();
+        _showUpdateMessage(
+          'Не вдалося завантажити оновлення. Ваші записи не змінено.',
+        );
       }
     }
   }
@@ -172,7 +210,12 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
       context: context,
       builder: (context) => AlertDialog(
         content: Text(message),
-        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('OK'))],
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('OK'),
+          ),
+        ],
       ),
     );
   }
@@ -193,11 +236,19 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
       final action = request['action'] as String;
       if (action == 'showDiagnostics') {
         if (mounted) {
-          unawaited(Navigator.of(context).push<void>(MaterialPageRoute(
-            builder: (_) => SyncDiagnosticsScreen(syncService: widget.syncService),
-          )));
+          unawaited(
+            Navigator.of(context).push<void>(
+              MaterialPageRoute(
+                builder: (_) =>
+                    SyncDiagnosticsScreen(syncService: widget.syncService),
+              ),
+            ),
+          );
         }
-        reply = {'id': id, 'result': {'ok': true}};
+        reply = {
+          'id': id,
+          'result': {'ok': true},
+        };
       } else {
         final result = await PwaBridge(widget.syncService).handle(
           action,
@@ -206,9 +257,14 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
         reply = {'id': id, 'result': result};
       }
     } catch (error) {
-      reply = {'id': id, 'error': error.toString().replaceFirst('Bad state: ', '')};
+      reply = {
+        'id': id,
+        'error': error.toString().replaceFirst('Bad state: ', ''),
+      };
     }
-    await _controller?.runJavaScript('window.salonNativeResolve?.(${jsonEncode(reply)})');
+    await _controller?.runJavaScript(
+      'window.salonNativeResolve?.(${jsonEncode(reply)})',
+    );
   }
 
   Future<void> _setWebSession() async {
@@ -217,12 +273,14 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
     if (token == null || token.isEmpty) {
       throw StateError('Мобільну сесію не знайдено.');
     }
-    await _cookies.setCookie(WebViewCookie(
-      name: 'token',
-      value: token,
-      domain: Uri.parse(ApiClient.baseUrl).host,
-      path: '/',
-    ));
+    await _cookies.setCookie(
+      WebViewCookie(
+        name: 'token',
+        value: token,
+        domain: Uri.parse(ApiClient.baseUrl).host,
+        path: '/',
+      ),
+    );
   }
 
   Future<void> _open() async {
@@ -231,29 +289,35 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
       final controller = WebViewController()
         ..setJavaScriptMode(JavaScriptMode.unrestricted)
         ..setBackgroundColor(const Color(0xFF121214))
-        ..addJavaScriptChannel('SalonNative', onMessageReceived: (message) {
-          unawaited(_handleNativeMessage(message));
-        })
-        ..setNavigationDelegate(NavigationDelegate(
-          onNavigationRequest: (request) {
-            if (Uri.tryParse(request.url)?.path == '/login') {
-              unawaited(_refreshSession());
-              return NavigationDecision.prevent;
-            }
-            return NavigationDecision.navigate;
+        ..addJavaScriptChannel(
+          'SalonNative',
+          onMessageReceived: (message) {
+            unawaited(_handleNativeMessage(message));
           },
-          onPageFinished: (_) {
-            if (mounted) setState(() => _loading = false);
-          },
-          onWebResourceError: (error) {
-            if (error.isForMainFrame == true && mounted) {
-              setState(() {
-                _loading = false;
-                _error = 'Не вдалося відкрити календар. Перевірте зв’язок і повторіть.';
-              });
-            }
-          },
-        ));
+        )
+        ..setNavigationDelegate(
+          NavigationDelegate(
+            onNavigationRequest: (request) {
+              if (Uri.tryParse(request.url)?.path == '/login') {
+                unawaited(_refreshSession());
+                return NavigationDecision.prevent;
+              }
+              return NavigationDecision.navigate;
+            },
+            onPageFinished: (_) {
+              if (mounted) setState(() => _loading = false);
+            },
+            onWebResourceError: (error) {
+              if (error.isForMainFrame == true && mounted) {
+                setState(() {
+                  _loading = false;
+                  _error =
+                      'Не вдалося відкрити календар. Перевірте зв’язок і повторіть.';
+                });
+              }
+            },
+          ),
+        );
       if (!mounted) return;
       setState(() {
         _controller = controller;
@@ -264,7 +328,8 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
       if (mounted) {
         setState(() {
           _loading = false;
-          _error = 'Не вдалося відкрити календар. Перевірте зв’язок і повторіть.';
+          _error =
+              'Не вдалося відкрити календар. Перевірте зв’язок і повторіть.';
         });
       }
     }
@@ -288,32 +353,54 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: SafeArea(
-        child: Stack(children: [
-          if (_controller != null) WebViewWidget(controller: _controller!),
-          if (_loading) const Center(child: CircularProgressIndicator()),
-          if (_error != null)
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  Text(_error!, textAlign: TextAlign.center),
-                  const SizedBox(height: 16),
-                  FilledButton(
-                    onPressed: () {
-                      setState(() {
-                        _error = null;
-                        _loading = true;
-                      });
-                      unawaited(_controller == null ? _open() : _refreshSession());
-                    },
-                    child: const Text('Повторити'),
-                  ),
-                ]),
-              ),
+    if (!widget.webOnly) {
+      return CalendarScreen(
+        syncService: widget.syncService,
+        onOpenWeb: () => Navigator.of(context).push<void>(
+          MaterialPageRoute(
+            builder: (_) => PwaScreen(
+              apiClient: widget.apiClient,
+              syncService: widget.syncService,
+              webOnly: true,
             ),
-        ]),
+          ),
+        ),
+      );
+    }
+    return Scaffold(
+      appBar: AppBar(title: const Text('Вебверсія')),
+      body: SafeArea(
+        child: Stack(
+          children: [
+            if (_controller != null) WebViewWidget(controller: _controller!),
+            if (_loading) const Center(child: CircularProgressIndicator()),
+            if (_error != null)
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(_error!, textAlign: TextAlign.center),
+                      const SizedBox(height: 16),
+                      FilledButton(
+                        onPressed: () {
+                          setState(() {
+                            _error = null;
+                            _loading = true;
+                          });
+                          unawaited(
+                            _controller == null ? _open() : _refreshSession(),
+                          );
+                        },
+                        child: const Text('Повторити'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }

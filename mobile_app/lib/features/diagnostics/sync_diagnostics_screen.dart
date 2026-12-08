@@ -47,9 +47,8 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
         builder: (context, status, _) {
           final lastSync = status.lastSyncAt == null
               ? 'Ще не було'
-              : DateFormat('dd.MM.yyyy HH:mm:ss').format(
-                  status.lastSyncAt!.toLocal(),
-                );
+              : DateFormat('dd.MM.yyyy HH:mm:ss')
+                  .format(status.lastSyncAt!.toLocal());
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
@@ -76,15 +75,21 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
                 value: _breaksCount.toString(),
               ),
               _DiagnosticTile(
-                  label: 'Очікує відправлення', value: '$_pendingCount'),
+                label: 'Очікує відправлення',
+                value: '$_pendingCount',
+              ),
               _DiagnosticTile(
-                  label: 'Помилок синхронізації', value: '$_failedCount'),
+                label: 'Помилок синхронізації',
+                value: '$_failedCount',
+              ),
               if (status.error != null)
                 _DiagnosticTile(label: 'Остання помилка', value: status.error!),
               if (_failedChanges.isNotEmpty) ...[
                 const SizedBox(height: 12),
-                Text('Зміни, що потребують уваги',
-                    style: Theme.of(context).textTheme.titleMedium),
+                Text(
+                  'Зміни, що потребують уваги',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
                 for (final change in _failedChanges)
                   Card(
                     child: ListTile(
@@ -110,8 +115,10 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
                   ),
               ],
               const SizedBox(height: 12),
-              Text('Останні події',
-                  style: Theme.of(context).textTheme.titleMedium),
+              Text(
+                'Останні події',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
               if (_recentEvents.isEmpty)
                 const ListTile(title: Text('Подій ще немає'))
               else
@@ -121,7 +128,12 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
                     leading: Icon(_eventIcon(event['event_type'])),
                     title: Text(event['description']?.toString() ?? 'Подія'),
                     subtitle: Text(
-                      '${_entityName(event['entity_type'])} · ${_formatEventTime(event['created_at'])}',
+                      [
+                        _entityName(event['entity_type']),
+                        _formatEventTime(event['created_at']),
+                        if (event['operation_id'] != null)
+                          'Код: ${event['operation_id'].toString().split('-').first}',
+                      ].join(' · '),
                     ),
                   ),
               const SizedBox(height: 16),
@@ -133,9 +145,9 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
                         await _reload();
                       },
                 icon: const Icon(Icons.sync),
-                label: Text(status.isSyncing
-                    ? 'Синхронізуємо…'
-                    : 'Синхронізувати зараз'),
+                label: Text(
+                  status.isSyncing ? 'Синхронізуємо…' : 'Синхронізувати зараз',
+                ),
               ),
             ],
           );
@@ -209,10 +221,7 @@ class _DiagnosticTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Card(
-      child: ListTile(
-        title: Text(label),
-        subtitle: Text(value),
-      ),
+      child: ListTile(title: Text(label), subtitle: Text(value)),
     );
   }
 }

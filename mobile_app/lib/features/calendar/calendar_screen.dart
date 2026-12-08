@@ -11,9 +11,10 @@ import 'break_editor.dart';
 import 'calendar_models.dart';
 
 class CalendarScreen extends StatefulWidget {
-  const CalendarScreen({required this.syncService, super.key});
+  const CalendarScreen({required this.syncService, this.onOpenWeb, super.key});
 
   final SyncService syncService;
+  final VoidCallback? onOpenWeb;
 
   @override
   State<CalendarScreen> createState() => _CalendarScreenState();
@@ -25,6 +26,7 @@ class _CalendarScreenState extends State<CalendarScreen>
   CachedSchedule _schedule = CachedSchedule(appointments: [], breaks: []);
   List<Map<String, Object?>> _masters = const [];
   bool _isLoadingCache = true;
+  int _cacheRequest = 0;
   bool _isAdmin = false;
   int? _masterId;
   String? _lastStatusMessage;
@@ -66,11 +68,13 @@ class _CalendarScreenState extends State<CalendarScreen>
   }
 
   Future<void> _reloadCache() async {
+    final request = ++_cacheRequest;
+    final start = _weekStart;
     final schedule = await widget.syncService.database.loadSchedule(
-      _weekStart,
-      _weekStart.add(const Duration(days: 6)),
+      start,
+      start.add(const Duration(days: 6)),
     );
-    if (!mounted) return;
+    if (!mounted || request != _cacheRequest) return;
     setState(() {
       _schedule = schedule;
       _isLoadingCache = false;
@@ -117,6 +121,12 @@ class _CalendarScreenState extends State<CalendarScreen>
       appBar: AppBar(
         title: Text('${_formatDate(_weekStart)} – ${_formatDate(weekEnd)}'),
         actions: [
+          if (widget.onOpenWeb != null)
+            IconButton(
+              tooltip: 'Вебверсія (потрібен інтернет)',
+              onPressed: widget.onOpenWeb,
+              icon: const Icon(Icons.language),
+            ),
           if (_isAdmin && _masters.isNotEmpty)
             PopupMenuButton<int>(
               tooltip: 'Обрати майстра',
@@ -127,10 +137,12 @@ class _CalendarScreenState extends State<CalendarScreen>
                 _reloadCache();
               },
               itemBuilder: (context) => _masters
-                  .map((master) => PopupMenuItem<int>(
-                        value: master['server_id'] as int,
-                        child: Text(master['name']?.toString() ?? 'Майстер'),
-                      ))
+                  .map(
+                    (master) => PopupMenuItem<int>(
+                      value: master['server_id'] as int,
+                      child: Text(master['name']?.toString() ?? 'Майстер'),
+                    ),
+                  )
                   .toList(),
             ),
           IconButton(
@@ -142,9 +154,8 @@ class _CalendarScreenState extends State<CalendarScreen>
             tooltip: 'Діагностика синхронізації',
             onPressed: () => Navigator.of(context).push(
               MaterialPageRoute(
-                builder: (_) => SyncDiagnosticsScreen(
-                  syncService: widget.syncService,
-                ),
+                builder: (_) =>
+                    SyncDiagnosticsScreen(syncService: widget.syncService),
               ),
             ),
             icon: const Icon(Icons.monitor_heart_outlined),
@@ -155,10 +166,8 @@ class _CalendarScreenState extends State<CalendarScreen>
         children: [
           ValueListenableBuilder<SyncStatus>(
             valueListenable: widget.syncService.status,
-            builder: (context, status, _) => _SyncBanner(
-              status: status,
-              onSync: widget.syncService.syncNow,
-            ),
+            builder: (context, status, _) =>
+                _SyncBanner(status: status, onSync: widget.syncService.syncNow),
           ),
           Expanded(
             child: _isLoadingCache
@@ -202,8 +211,11 @@ class _CalendarScreenState extends State<CalendarScreen>
               Expanded(
                 child: OutlinedButton.icon(
                   onPressed: () {
-                    setState(() => _weekStart =
-                        _weekStart.subtract(const Duration(days: 7)));
+                    setState(
+                      () => _weekStart = _weekStart.subtract(
+                        const Duration(days: 7),
+                      ),
+                    );
                     _reloadCache();
                   },
                   icon: const Icon(Icons.chevron_left),
@@ -223,8 +235,10 @@ class _CalendarScreenState extends State<CalendarScreen>
               Expanded(
                 child: OutlinedButton.icon(
                   onPressed: () {
-                    setState(() =>
-                        _weekStart = _weekStart.add(const Duration(days: 7)));
+                    setState(
+                      () =>
+                          _weekStart = _weekStart.add(const Duration(days: 7)),
+                    );
                     _reloadCache();
                   },
                   icon: const Icon(Icons.chevron_right),
@@ -260,13 +274,15 @@ class _CalendarScreenState extends State<CalendarScreen>
     if (appointment?.hasServerConflict == true) {
       final choice = await _showConflictDialog();
       if (choice == 'cloud') {
-        await widget.syncService.database
-            .useServerAppointment(appointment!.localId);
+        await widget.syncService.database.useServerAppointment(
+          appointment!.localId,
+        );
         await widget.syncService.hydrate();
         await _reloadCache();
       } else if (choice == 'local') {
-        await widget.syncService.database
-            .keepLocalAppointment(appointment!.localId);
+        await widget.syncService.database.keepLocalAppointment(
+          appointment!.localId,
+        );
         unawaited(widget.syncService.syncNow());
       }
       return;
@@ -320,9 +336,11 @@ class _CalendarScreenState extends State<CalendarScreen>
       appointmentStatus: draft.status,
     );
     await _reloadCache();
-    _showMessage(widget.syncService.status.value.isOnline
-        ? 'Збережено на телефоні. Синхронізуємо з хмарою…'
-        : 'Збережено на телефоні. Надішлемо, коли з’явиться мережа.');
+    _showMessage(
+      widget.syncService.status.value.isOnline
+          ? 'Збережено на телефоні. Синхронізуємо з хмарою…'
+          : 'Збережено на телефоні. Надішлемо, коли з’явиться мережа.',
+    );
   }
 
   Future<void> _deleteAppointment(CalendarAppointment appointment) async {
@@ -331,23 +349,28 @@ class _CalendarScreenState extends State<CalendarScreen>
       builder: (context) => AlertDialog(
         title: const Text('Видалити запис?'),
         content: Text(
-            'Запис для ${appointment.clientName} буде видалено з календаря.'),
+          'Запис для ${appointment.clientName} буде видалено з календаря.',
+        ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Скасувати')),
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Скасувати'),
+          ),
           FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Видалити')),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Видалити'),
+          ),
         ],
       ),
     );
     if (accepted != true) return;
     await widget.syncService.deleteAppointment(appointment);
     await _reloadCache();
-    _showMessage(widget.syncService.status.value.isOnline
-        ? 'Запис видалено з телефона. Синхронізуємо…'
-        : 'Запис видалено з телефона. Зміна надішлеться після відновлення мережі.');
+    _showMessage(
+      widget.syncService.status.value.isOnline
+          ? 'Запис видалено з телефона. Синхронізуємо…'
+          : 'Запис видалено з телефона. Зміна надішлеться після відновлення мережі.',
+    );
   }
 
   Future<void> _addBreak() => _editBreak(null, initialDate: DateTime.now());
@@ -389,9 +412,11 @@ class _CalendarScreenState extends State<CalendarScreen>
       label: draft.label,
     );
     await _reloadCache();
-    _showMessage(widget.syncService.status.value.isOnline
-        ? 'Час збережено на телефоні. Синхронізуємо…'
-        : 'Час збережено на телефоні. Надішлемо після відновлення мережі.');
+    _showMessage(
+      widget.syncService.status.value.isOnline
+          ? 'Час збережено на телефоні. Синхронізуємо…'
+          : 'Час збережено на телефоні. Надішлемо після відновлення мережі.',
+    );
   }
 
   Future<void> _deleteBreak(CalendarBreak item) async {
@@ -402,11 +427,13 @@ class _CalendarScreenState extends State<CalendarScreen>
         content: Text('«${item.label}» буде видалено з календаря.'),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Скасувати')),
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Скасувати'),
+          ),
           FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Видалити')),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Видалити'),
+          ),
         ],
       ),
     );
@@ -538,8 +565,9 @@ class _SyncBanner extends StatelessWidget {
                   if (status.error != null)
                     Text(
                       status.error!,
-                      style:
-                          TextStyle(color: Theme.of(context).colorScheme.error),
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
                     ),
                 ],
               ),
@@ -585,22 +613,26 @@ class _DaySection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final events = <({String time, Widget widget})>[
-      ...appointments.map((item) => (
-            time: item.startTime,
-            widget: _AppointmentTile(
-              item: item,
-              onTap: () => onAppointmentTap(item),
-              onDelete: () => onAppointmentDelete(item),
-            ),
-          )),
-      ...breaks.map((item) => (
-            time: item.startTime,
-            widget: _BreakTile(
-              item: item,
-              onTap: () => onBreakTap(item),
-              onDelete: () => onBreakDelete(item),
-            ),
-          )),
+      ...appointments.map(
+        (item) => (
+          time: item.startTime,
+          widget: _AppointmentTile(
+            item: item,
+            onTap: () => onAppointmentTap(item),
+            onDelete: () => onAppointmentDelete(item),
+          ),
+        ),
+      ),
+      ...breaks.map(
+        (item) => (
+          time: item.startTime,
+          widget: _BreakTile(
+            item: item,
+            onTap: () => onBreakTap(item),
+            onDelete: () => onBreakDelete(item),
+          ),
+        ),
+      ),
     ]..sort((a, b) => a.time.compareTo(b.time));
 
     return Card(
@@ -648,17 +680,21 @@ class _AppointmentTile extends StatelessWidget {
     return ListTile(
       contentPadding: EdgeInsets.zero,
       leading: Icon(
-          item.isPending ? Icons.cloud_upload_outlined : Icons.event_available,
-          color: color),
+        item.isPending ? Icons.cloud_upload_outlined : Icons.event_available,
+        color: color,
+      ),
       title: Text('${item.startTime} · ${item.clientName}'),
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-              '${item.service} · ${item.durationMin} хв · ${_statusLabel(item.status)}'),
+            '${item.service} · ${item.durationMin} хв · ${_statusLabel(item.status)}',
+          ),
           if (item.syncError != null)
-            Text(item.syncError!,
-                style: TextStyle(color: Theme.of(context).colorScheme.error)),
+            Text(
+              item.syncError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
         ],
       ),
       trailing: IconButton(
@@ -682,8 +718,11 @@ class _AppointmentTile extends StatelessWidget {
 }
 
 class _BreakTile extends StatelessWidget {
-  const _BreakTile(
-      {required this.item, required this.onTap, required this.onDelete});
+  const _BreakTile({
+    required this.item,
+    required this.onTap,
+    required this.onDelete,
+  });
 
   final CalendarBreak item;
   final VoidCallback onTap;
