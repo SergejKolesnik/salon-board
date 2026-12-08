@@ -1,8 +1,11 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:salon_board_mobile/core/db/local_database.dart';
 import 'package:salon_board_mobile/features/calendar/calendar_models.dart';
+import 'package:salon_board_mobile/features/calendar/weekly_appointment_dates.dart';
 
 void main() {
   late LocalDatabase database;
@@ -58,6 +61,142 @@ void main() {
         },
         'errors': <Object>[],
       };
+
+  Future<List<CalendarAppointment>> weekly(
+    DateTime first, {
+    int masterId = 7,
+  }) =>
+      database.saveWeeklyAppointments(
+        dates: WeeklyAppointmentDates(first, 4),
+        masterId: masterId,
+        clientName: 'Новий тестовий клієнт',
+        phone: '',
+        service: 'Тестова послуга',
+        serviceIds: const [],
+        clientId: null,
+        startTime: '10:00',
+        durationMin: 60,
+        notes: '',
+        status: 'scheduled',
+      );
+
+  test('weekly dates stay on Wednesday across year and DST boundaries', () {
+    final dates = WeeklyAppointmentDates(DateTime(2026, 12, 30, 15), 3);
+    expect(dates.isoDates, ['2026-12-30', '2027-01-06', '2027-01-13']);
+    final autumn = WeeklyAppointmentDates(DateTime(2026, 10, 21), 4);
+    expect(autumn.items.every((date) => date.weekday == DateTime.wednesday),
+        isTrue);
+    expect(autumn.isoDates,
+        ['2026-10-21', '2026-10-28', '2026-11-04', '2026-11-11']);
+    expect(() => WeeklyAppointmentDates(DateTime(2026, 12, 30), 27),
+        throwsRangeError);
+  });
+
+  test('weekly booking saves all dates and retry identities across restart',
+      () async {
+    final saved = await weekly(DateTime(2026, 12, 9));
+    expect(saved.map((item) => item.date),
+        ['2026-12-09', '2026-12-16', '2026-12-23', '2026-12-30']);
+    expect(saved.map((item) => item.startTime).toSet(), {'10:00'});
+    final initial = await database.preparePushBatch();
+    expect(initial.length, 4);
+    final refs = initial
+        .map((row) => (jsonDecode(row['data_json'] as String)
+            as Map)['series_client_ref'])
+        .toSet();
+    expect(refs.single, isA<String>());
+    expect(initial.map((row) => row['mutation_id']).toSet().length, 4);
+    expect(initial.map((row) => row['local_id']).toSet().length, 4);
+    await database.close();
+    final retry = await database.preparePushBatch();
+    expect(retry.map((row) => row['mutation_id']),
+        initial.map((row) => row['mutation_id']));
+    expect(retry.map((row) => row['data_json']),
+        initial.map((row) => row['data_json']));
+    final visible = await database.loadSchedule(
+        DateTime(2026, 12, 9), DateTime(2026, 12, 30));
+    expect(visible.appointments.length, 4);
+    expect(visible.appointments.every((item) => item.isPending), isTrue);
+  });
+
+  test(
+      'editing a yet-unconfirmed occurrence retains its new-client series identity',
+      () async {
+    final saved = await weekly(DateTime(2026, 12, 9));
+    final occurrence = saved.first;
+    final initial = await database.preparePushBatch();
+    final originalMutation =
+        initial.firstWhere((item) => item['local_id'] == occurrence.localId);
+    final expected = (jsonDecode(originalMutation['data_json'] as String)
+        as Map)['series_client_ref'];
+    expect(expected, isA<String>());
+    await database.saveAppointment(
+      localId: occurrence.localId,
+      serverId: null,
+      masterId: 7,
+      clientName: occurrence.clientName,
+      phone: occurrence.phone,
+      service: occurrence.service,
+      serviceIds: occurrence.serviceIds,
+      clientId: null,
+      date: occurrence.date,
+      startTime: '12:00',
+      durationMin: 60,
+      notes: '',
+      status: 'scheduled',
+      baseVersion: 0,
+    );
+    await database.applyPushResult(
+      ack(occurrence.localId, 1, 'create'),
+      sentBatch: initial,
+    );
+    final db = await database.database;
+    final pending = await db.query('pending_changes',
+        where: 'local_id=?', whereArgs: [occurrence.localId]);
+    final data = jsonDecode(pending.single['data_json'] as String) as Map;
+    expect(data['series_client_ref'], expected);
+    expect(data['start_time'], '12:00');
+  });
+
+  test('any clash rolls back whole weekly series including outbox', () async {
+    await database.saveBootstrap({
+      'appointments': [
+        {
+          'id': 125,
+          'uuid': 'cached-other',
+          'master_id': 7,
+          'client_name': 'Інший тест',
+          'appt_date': '2026-12-16',
+          'start_time': '10:00',
+          'duration_min': 60,
+          'service': 'Тест'
+        },
+      ],
+    });
+    await database.saveBreak(
+      localId: null,
+      serverId: null,
+      masterId: 7,
+      date: '2026-12-30',
+      startTime: '10:30',
+      endTime: '11:30',
+      label: 'Зайнято',
+      baseVersion: null,
+    );
+    final pending = await database.pendingCount();
+    await expectLater(
+      weekly(DateTime(2026, 12, 9)),
+      throwsA(isA<WeeklyAppointmentConflict>().having(
+        (error) => error.dates,
+        'dates',
+        ['2026-12-16', '2026-12-30'],
+      )),
+    );
+    final visible = await database.loadSchedule(
+        DateTime(2026, 12, 9), DateTime(2026, 12, 30));
+    expect(visible.appointments.map((item) => item.localId), ['cached-other']);
+    expect(await database.pendingCount(), pending);
+  });
 
   test(
     'keeps a newer offline edit when an older create is acknowledged',

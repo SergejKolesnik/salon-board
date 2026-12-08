@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../features/calendar/calendar_models.dart';
+import '../../features/calendar/weekly_appointment_dates.dart';
 import '../api/api_client.dart';
 import '../db/local_database.dart';
 import 'sync_status.dart';
@@ -86,6 +87,37 @@ class SyncService {
     await _refreshQueueCounts();
     if (status.value.isOnline) unawaited(syncNow());
     return appointment;
+  }
+
+  Future<List<CalendarAppointment>> saveWeeklyAppointments({
+    required WeeklyAppointmentDates dates,
+    required int masterId,
+    required String clientName,
+    required String phone,
+    required String service,
+    required List<int> serviceIds,
+    required int? clientId,
+    required String startTime,
+    required int durationMin,
+    required String notes,
+    required String appointmentStatus,
+  }) async {
+    final appointments = await _database.saveWeeklyAppointments(
+      dates: dates,
+      masterId: masterId,
+      clientName: clientName,
+      phone: phone,
+      service: service,
+      serviceIds: serviceIds,
+      clientId: clientId,
+      startTime: startTime,
+      durationMin: durationMin,
+      notes: notes,
+      status: appointmentStatus,
+    );
+    await _refreshQueueCounts();
+    if (status.value.isOnline) unawaited(syncNow());
+    return appointments;
   }
 
   Future<void> deleteAppointment(CalendarAppointment appointment) async {

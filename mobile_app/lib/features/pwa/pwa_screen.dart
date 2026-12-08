@@ -356,15 +356,7 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
     if (!widget.webOnly) {
       return CalendarScreen(
         syncService: widget.syncService,
-        onOpenWeb: () => Navigator.of(context).push<void>(
-          MaterialPageRoute(
-            builder: (_) => PwaScreen(
-              apiClient: widget.apiClient,
-              syncService: widget.syncService,
-              webOnly: true,
-            ),
-          ),
-        ),
+        onCheckForUpdate: () => unawaited(_checkForUpdate()),
       );
     }
     return Scaffold(

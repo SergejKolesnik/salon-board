@@ -3,6 +3,7 @@ import 'package:intl/intl.dart';
 
 import '../../core/db/local_database.dart';
 import 'calendar_models.dart';
+import 'weekly_appointment_dates.dart';
 
 class AppointmentDraft {
   const AppointmentDraft({
@@ -16,6 +17,7 @@ class AppointmentDraft {
     required this.durationMin,
     required this.notes,
     required this.status,
+    this.weeklyDates,
   });
 
   final String clientName;
@@ -28,19 +30,24 @@ class AppointmentDraft {
   final int durationMin;
   final String notes;
   final String status;
+  final WeeklyAppointmentDates? weeklyDates;
 }
 
 class AppointmentEditor extends StatefulWidget {
   const AppointmentEditor({
     required this.database,
     required this.initialDate,
+    this.initialTime,
     this.appointment,
+    this.onSaveWeekly,
     super.key,
   });
 
   final LocalDatabase database;
   final DateTime initialDate;
+  final TimeOfDay? initialTime;
   final CalendarAppointment? appointment;
+  final Future<void> Function(AppointmentDraft draft)? onSaveWeekly;
 
   @override
   State<AppointmentEditor> createState() => _AppointmentEditorState();
@@ -62,6 +69,19 @@ class _AppointmentEditorState extends State<AppointmentEditor> {
   List<ClientOption> _clients = const [];
   bool _loadingReferences = true;
   bool _saving = false;
+  bool _repeatWeekly = false;
+  int _repeatCount = 4;
+  String? _weeklyError;
+
+  static const _weekdays = <int, String>{
+    DateTime.monday: 'Щопонеділка',
+    DateTime.tuesday: 'Щовівторка',
+    DateTime.wednesday: 'Щосереди',
+    DateTime.thursday: 'Щочетверга',
+    DateTime.friday: 'Щоп’ятниці',
+    DateTime.saturday: 'Щосуботи',
+    DateTime.sunday: 'Щонеділі',
+  };
 
   static const _statuses = <String, String>{
     'scheduled': 'Заплановано',
@@ -78,10 +98,11 @@ class _AppointmentEditorState extends State<AppointmentEditor> {
     final parsedDate = item == null ? null : DateTime.tryParse(item.date);
     final parts = (item?.startTime ?? '10:00').split(':');
     _date = parsedDate ?? widget.initialDate;
-    _time = TimeOfDay(
-      hour: int.tryParse(parts.first) ?? 10,
-      minute: parts.length > 1 ? int.tryParse(parts[1]) ?? 0 : 0,
-    );
+    _time = (item == null ? widget.initialTime : null) ??
+        TimeOfDay(
+          hour: int.tryParse(parts.first) ?? 10,
+          minute: parts.length > 1 ? int.tryParse(parts[1]) ?? 0 : 0,
+        );
     _status = item?.status ?? 'scheduled';
     _selectedServices = item?.serviceIds.toSet() ?? <int>{};
     _clientId = item?.clientId;
@@ -139,16 +160,26 @@ class _AppointmentEditorState extends State<AppointmentEditor> {
       lastDate: DateTime(2035),
       locale: const Locale('uk'),
     );
-    if (chosen != null) setState(() => _date = chosen);
+    if (chosen != null) {
+      setState(() {
+        _date = chosen;
+        _weeklyError = null;
+      });
+    }
   }
 
   Future<void> _chooseTime() async {
     final chosen = await showTimePicker(context: context, initialTime: _time);
-    if (chosen != null) setState(() => _time = chosen);
+    if (chosen != null) {
+      setState(() {
+        _time = chosen;
+        _weeklyError = null;
+      });
+    }
   }
 
-  void _submit() {
-    if (!_formKey.currentState!.validate()) return;
+  Future<void> _submit() async {
+    if (_saving || !_formKey.currentState!.validate()) return;
     final selected = _services
         .where((service) => _selectedServices.contains(service.id))
         .toList();
@@ -161,27 +192,65 @@ class _AppointmentEditorState extends State<AppointmentEditor> {
       );
       return;
     }
-    setState(() => _saving = true);
-    Navigator.of(context).pop(
-      AppointmentDraft(
-        clientName: _nameController.text.trim(),
-        phone: _phoneController.text.trim(),
-        service: serviceName,
-        serviceIds: selected.map((service) => service.id).toList(),
-        clientId: _clientId,
-        date: DateFormat('yyyy-MM-dd').format(_date),
-        startTime:
-            '${_time.hour.toString().padLeft(2, '0')}:${_time.minute.toString().padLeft(2, '0')}',
-        durationMin: int.parse(_durationController.text.trim()),
-        notes: _notesController.text.trim(),
-        status: _status,
-      ),
+    final weeklyDates = _repeatWeekly && widget.onSaveWeekly != null
+        ? WeeklyAppointmentDates(_date, _repeatCount)
+        : null;
+    final duration = int.parse(_durationController.text.trim());
+    if (weeklyDates != null &&
+        _time.hour * 60 + _time.minute + duration > 1440) {
+      setState(() => _weeklyError = 'Запис має закінчитися в той самий день.');
+      return;
+    }
+    final draft = AppointmentDraft(
+      clientName: _nameController.text.trim(),
+      phone: _phoneController.text.trim(),
+      service: serviceName,
+      serviceIds: selected.map((service) => service.id).toList(),
+      clientId: _clientId,
+      date: DateFormat('yyyy-MM-dd').format(_date),
+      startTime:
+          '${_time.hour.toString().padLeft(2, '0')}:${_time.minute.toString().padLeft(2, '0')}',
+      durationMin: duration,
+      notes: _notesController.text.trim(),
+      status: _status,
+      weeklyDates: weeklyDates,
     );
+    setState(() {
+      _saving = true;
+      _weeklyError = null;
+    });
+    if (weeklyDates != null) {
+      try {
+        await widget.onSaveWeekly!(draft);
+      } on WeeklyAppointmentConflict catch (conflict) {
+        if (!mounted) return;
+        final days = conflict.dates
+            .map((day) => DateFormat('dd.MM.yyyy').format(DateTime.parse(day)))
+            .join(', ');
+        setState(() {
+          _saving = false;
+          _weeklyError = 'Час зайнятий: $days. Жодного запису не створено.';
+        });
+        return;
+      } catch (_) {
+        if (!mounted) return;
+        setState(() {
+          _saving = false;
+          _weeklyError = 'Не вдалося зберегти серію. Спробуйте ще раз.';
+        });
+        return;
+      }
+    }
+    if (mounted) Navigator.of(context).pop(draft);
   }
 
   @override
   Widget build(BuildContext context) {
     final item = widget.appointment;
+    final repeatEnabled = item == null && widget.onSaveWeekly != null;
+    final dates = repeatEnabled && _repeatWeekly
+        ? WeeklyAppointmentDates(_date, _repeatCount)
+        : null;
     return AlertDialog(
       title: Text(item == null ? 'Новий запис' : 'Редагувати запис'),
       content: SizedBox(
@@ -308,6 +377,46 @@ class _AppointmentEditorState extends State<AppointmentEditor> {
                     ),
                   ],
                 ),
+                if (repeatEnabled) ...[
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Повторювати щотижня'),
+                    subtitle: dates == null
+                        ? null
+                        : Text(
+                            '${_weekdays[_date.weekday]} о ${_time.format(context)}'),
+                    value: _repeatWeekly,
+                    onChanged: _saving
+                        ? null
+                        : (value) => setState(() {
+                              _repeatWeekly = value;
+                              _weeklyError = null;
+                            }),
+                  ),
+                  if (dates != null) ...[
+                    DropdownButtonFormField<int>(
+                      initialValue: _repeatCount,
+                      decoration: const InputDecoration(
+                        labelText: 'Кількість записів (разом із першим)',
+                      ),
+                      items: [
+                        for (var count = 2;
+                            count <= WeeklyAppointmentDates.maxCount;
+                            count++)
+                          DropdownMenuItem(value: count, child: Text('$count')),
+                      ],
+                      onChanged: _saving
+                          ? null
+                          : (value) => setState(() {
+                                _repeatCount = value ?? 4;
+                                _weeklyError = null;
+                              }),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                        'Останній запис: ${DateFormat('dd.MM.yyyy').format(dates.items.last)}'),
+                  ],
+                ],
                 TextFormField(
                   controller: _durationController,
                   decoration:
@@ -345,13 +454,20 @@ class _AppointmentEditorState extends State<AppointmentEditor> {
         ),
       ),
       actions: [
+        if (_weeklyError case final message?)
+          Text(message,
+              style: TextStyle(color: Theme.of(context).colorScheme.error)),
         TextButton(
           onPressed: _saving ? null : () => Navigator.of(context).pop(),
           child: const Text('Скасувати'),
         ),
         FilledButton(
           onPressed: _saving ? null : _submit,
-          child: Text(_saving ? 'Збереження…' : 'Зберегти'),
+          child: Text(_saving
+              ? 'Збереження…'
+              : dates != null
+                  ? 'Зберегти ${dates.items.length} записів'
+                  : 'Зберегти'),
         ),
       ],
     );

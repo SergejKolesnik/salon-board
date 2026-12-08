@@ -9,12 +9,17 @@ import '../diagnostics/sync_diagnostics_screen.dart';
 import 'appointment_editor.dart';
 import 'break_editor.dart';
 import 'calendar_models.dart';
+import 'local_calendar_grid.dart';
 
 class CalendarScreen extends StatefulWidget {
-  const CalendarScreen({required this.syncService, this.onOpenWeb, super.key});
+  const CalendarScreen({
+    required this.syncService,
+    this.onCheckForUpdate,
+    super.key,
+  });
 
   final SyncService syncService;
-  final VoidCallback? onOpenWeb;
+  final VoidCallback? onCheckForUpdate;
 
   @override
   State<CalendarScreen> createState() => _CalendarScreenState();
@@ -22,7 +27,10 @@ class CalendarScreen extends StatefulWidget {
 
 class _CalendarScreenState extends State<CalendarScreen>
     with WidgetsBindingObserver {
+  static const _loadedDays = 14;
   late DateTime _weekStart;
+  late DateTime _visibleStart;
+  int _visibleDays = 3;
   CachedSchedule _schedule = CachedSchedule(appointments: [], breaks: []);
   List<Map<String, Object?>> _masters = const [];
   bool _isLoadingCache = true;
@@ -36,6 +44,7 @@ class _CalendarScreenState extends State<CalendarScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _weekStart = _startOfDay(DateTime.now());
+    _visibleStart = _weekStart;
     widget.syncService.status.addListener(_onSyncStatusChanged);
     _loadProfileAndCache();
   }
@@ -60,7 +69,8 @@ class _CalendarScreenState extends State<CalendarScreen>
     if (!mounted) return;
     setState(() {
       _isAdmin = profile['role'] == 'admin';
-      _masterId = (profile['master_id'] as int?) ??
+      _masterId =
+          (profile['master_id'] as int?) ??
           (masters.isNotEmpty ? masters.first['server_id'] as int? : null);
       _masters = masters;
     });
@@ -72,7 +82,7 @@ class _CalendarScreenState extends State<CalendarScreen>
     final start = _weekStart;
     final schedule = await widget.syncService.database.loadSchedule(
       start,
-      start.add(const Duration(days: 6)),
+      addCalendarDays(start, _loadedDays - 1),
     );
     if (!mounted || request != _cacheRequest) return;
     setState(() {
@@ -110,161 +120,284 @@ class _CalendarScreenState extends State<CalendarScreen>
 
   @override
   Widget build(BuildContext context) {
-    final weekEnd = _weekStart.add(const Duration(days: 6));
     final appointments = _schedule.appointments
-        .where((item) => _isAdmin || item.masterId == _masterId)
+        .where(
+          (item) => _masterId == null ? _isAdmin : item.masterId == _masterId,
+        )
         .toList();
     final breaks = _schedule.breaks
-        .where((item) => _isAdmin || item.masterId == _masterId)
+        .where(
+          (item) => _masterId == null ? _isAdmin : item.masterId == _masterId,
+        )
         .toList();
+    final today = _startOfDay(DateTime.now());
     return Scaffold(
+      backgroundColor: calendarBackground,
       appBar: AppBar(
-        title: Text('${_formatDate(_weekStart)} – ${_formatDate(weekEnd)}'),
+        toolbarHeight: 44,
+        backgroundColor: calendarSurface,
+        title: const Text(
+          'Body Balance',
+          style: TextStyle(
+            fontSize: 18,
+            color: calendarAccent,
+            fontWeight: FontWeight.w800,
+          ),
+        ),
         actions: [
-          if (widget.onOpenWeb != null)
-            IconButton(
-              tooltip: 'Вебверсія (потрібен інтернет)',
-              onPressed: widget.onOpenWeb,
-              icon: const Icon(Icons.language),
-            ),
-          if (_isAdmin && _masters.isNotEmpty)
-            PopupMenuButton<int>(
-              tooltip: 'Обрати майстра',
-              icon: const Icon(Icons.person_outline),
-              initialValue: _masterId,
-              onSelected: (value) {
-                setState(() => _masterId = value);
-                _reloadCache();
-              },
-              itemBuilder: (context) => _masters
-                  .map(
-                    (master) => PopupMenuItem<int>(
-                      value: master['server_id'] as int,
-                      child: Text(master['name']?.toString() ?? 'Майстер'),
-                    ),
-                  )
-                  .toList(),
-            ),
           IconButton(
             tooltip: 'Зайнятий час',
             onPressed: _addBreak,
             icon: const Icon(Icons.event_busy_outlined),
           ),
-          IconButton(
-            tooltip: 'Діагностика синхронізації',
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) =>
-                    SyncDiagnosticsScreen(syncService: widget.syncService),
-              ),
-            ),
-            icon: const Icon(Icons.monitor_heart_outlined),
-          ),
-        ],
-      ),
-      body: Column(
-        children: [
-          ValueListenableBuilder<SyncStatus>(
-            valueListenable: widget.syncService.status,
-            builder: (context, status, _) =>
-                _SyncBanner(status: status, onSync: widget.syncService.syncNow),
-          ),
-          Expanded(
-            child: _isLoadingCache
-                ? const Center(child: CircularProgressIndicator())
-                : RefreshIndicator(
-                    onRefresh: widget.syncService.syncNow,
-                    child: ListView.builder(
-                      padding: const EdgeInsets.fromLTRB(12, 12, 12, 96),
-                      itemCount: 7,
-                      itemBuilder: (context, index) {
-                        final day = _weekStart.add(Duration(days: index));
-                        final iso = DateFormat('yyyy-MM-dd').format(day);
-                        return _DaySection(
-                          date: day,
-                          appointments: appointments
-                              .where((item) => item.date == iso)
-                              .toList(),
-                          breaks:
-                              breaks.where((item) => item.date == iso).toList(),
-                          onAppointmentTap: _editAppointment,
-                          onAppointmentDelete: _deleteAppointment,
-                          onBreakTap: _editBreak,
-                          onBreakDelete: _deleteBreak,
-                        );
-                      },
-                    ),
+          PopupMenuButton<String>(
+            tooltip: 'Меню календаря',
+            onSelected: (choice) {
+              if (choice == 'diagnostics') {
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) =>
+                        SyncDiagnosticsScreen(syncService: widget.syncService),
                   ),
-          ),
-        ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _addAppointment,
-        icon: const Icon(Icons.add),
-        label: const Text('Новий запис'),
-      ),
-      bottomNavigationBar: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-          child: Row(
-            children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: () {
-                    setState(
-                      () => _weekStart = _weekStart.subtract(
-                        const Duration(days: 7),
-                      ),
-                    );
-                    _reloadCache();
-                  },
-                  icon: const Icon(Icons.chevron_left),
-                  label: const Text('Попередній тиждень'),
+                );
+              } else if (choice == 'update') {
+                widget.onCheckForUpdate?.call();
+              }
+            },
+            itemBuilder: (_) => [
+              const PopupMenuItem(
+                value: 'diagnostics',
+                child: Text('Діагностика синхронізації'),
+              ),
+              if (widget.onCheckForUpdate != null)
+                const PopupMenuItem(
+                  value: 'update',
+                  child: Text('Перевірити оновлення'),
                 ),
-              ),
-              const SizedBox(width: 8),
-              IconButton.filledTonal(
-                tooltip: 'Сьогодні',
-                onPressed: () {
-                  setState(() => _weekStart = _startOfDay(DateTime.now()));
-                  _reloadCache();
-                },
-                icon: const Icon(Icons.today),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: () {
-                    setState(
-                      () =>
-                          _weekStart = _weekStart.add(const Duration(days: 7)),
-                    );
-                    _reloadCache();
-                  },
-                  icon: const Icon(Icons.chevron_right),
-                  label: const Text('Наступний тиждень'),
-                  iconAlignment: IconAlignment.end,
-                ),
-              ),
             ],
           ),
+        ],
+      ),
+      body: SafeArea(
+        top: false,
+        bottom: false,
+        child: Column(
+          children: [
+            ValueListenableBuilder<SyncStatus>(
+              valueListenable: widget.syncService.status,
+              builder: (context, status, _) => _SyncBanner(
+                status: status,
+                onSync: widget.syncService.syncNow,
+              ),
+            ),
+            _buildCalendarControls(today),
+            Expanded(
+              child: _isLoadingCache
+                  ? const Center(child: CircularProgressIndicator())
+                  : LocalCalendarGrid(
+                      key: ValueKey(_weekStart),
+                      start: _weekStart,
+                      today: today,
+                      dayCount: _loadedDays,
+                      visibleDays: _visibleDays,
+                      appointments: appointments,
+                      breaks: breaks,
+                      onVisibleDay: (date) {
+                        if (mounted && date != _visibleStart) {
+                          setState(() => _visibleStart = date);
+                        }
+                      },
+                      onSlotTap: (date, time) =>
+                          _addAppointment(date: date, time: time),
+                      onAppointmentTap: _showAppointmentActions,
+                      onBreakTap: _showBreakActions,
+                    ),
+            ),
+          ],
+        ),
+      ),
+      floatingActionButton: FloatingActionButton(
+        shape: const CircleBorder(),
+        tooltip: 'Новий запис',
+        backgroundColor: calendarAccent,
+        foregroundColor: calendarBackground,
+        onPressed: _addAppointment,
+        child: const Icon(Icons.add, size: 30),
+      ),
+    );
+  }
+
+  Widget _buildCalendarControls(DateTime today) {
+    final last = addCalendarDays(_visibleStart, _visibleDays - 1);
+    final label = _visibleDays == 1
+        ? _formatDate(_visibleStart)
+        : '${_formatDate(_visibleStart)} – ${_formatDate(last)}';
+    return Material(
+      color: calendarSurface,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+        child: Row(
+          children: [
+            IconButton(
+              tooltip: 'Попередній тиждень',
+              onPressed: () => _jumpTo(addCalendarDays(_visibleStart, -7)),
+              icon: const Icon(Icons.chevron_left),
+            ),
+            Expanded(
+              child: TextButton(
+                key: const ValueKey('calendar-date-picker'),
+                onPressed: _pickCalendarDate,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Наступний тиждень',
+              onPressed: () => _jumpTo(addCalendarDays(_visibleStart, 7)),
+              icon: const Icon(Icons.chevron_right),
+            ),
+            IconButton(
+              tooltip: 'Сьогодні',
+              onPressed: () => _jumpTo(today),
+              icon: const Icon(Icons.today_outlined),
+            ),
+            for (final count in [1, 3])
+              ChoiceChip(
+                key: ValueKey('calendar-$count-day-mode'),
+                label: Text('${count}д'),
+                selected: count == _visibleDays,
+                showCheckmark: false,
+                selectedColor: const Color(0xff163735),
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                labelPadding: const EdgeInsets.symmetric(horizontal: 6),
+                labelStyle: TextStyle(
+                  color: count == _visibleDays ? calendarAccent : null,
+                ),
+                onSelected: (_) => setState(() => _visibleDays = count),
+              ),
+            if (_isAdmin && _masters.isNotEmpty)
+              PopupMenuButton<int>(
+                tooltip: 'Обрати майстра',
+                icon: const Icon(Icons.person_outline),
+                initialValue: _masterId,
+                onSelected: (value) => setState(() => _masterId = value),
+                itemBuilder: (context) => [
+                  for (final master in _masters)
+                    if (master['server_id'] is int)
+                      PopupMenuItem(
+                        value: master['server_id'] as int,
+                        child: Text(master['name']?.toString() ?? 'Майстер'),
+                      ),
+                ],
+              ),
+          ],
         ),
       ),
     );
   }
 
-  Future<void> _addAppointment() async {
-    final masterId = _masterId;
-    if (masterId == null) {
+  void _jumpTo(DateTime date) {
+    final day = _startOfDay(date);
+    setState(() {
+      _weekStart = day;
+      _visibleStart = day;
+    });
+    unawaited(_reloadCache());
+  }
+
+  Future<void> _pickCalendarDate() async {
+    final chosen = await showDatePicker(
+      context: context,
+      initialDate: _visibleStart,
+      firstDate: DateTime(2020),
+      lastDate: DateTime(2035, 12, 31),
+      locale: const Locale('uk'),
+    );
+    if (chosen != null && mounted) _jumpTo(chosen);
+  }
+
+  Future<void> _showAppointmentActions(CalendarAppointment item) async {
+    final action = await _showEventActions(
+      title: item.clientName,
+      detail: '${item.startTime} · ${item.service} · ${item.durationMin} хв',
+      syncError: item.syncError,
+    );
+    if (!mounted) return;
+    if (action == 'edit') {
+      await _editAppointment(item);
+    } else if (action == 'delete') {
+      await _deleteAppointment(item);
+    }
+  }
+
+  Future<void> _showBreakActions(CalendarBreak item) async {
+    final action = await _showEventActions(
+      title: item.label,
+      detail: '${item.startTime} – ${item.endTime}',
+      syncError: item.syncError,
+    );
+    if (!mounted) return;
+    if (action == 'edit') {
+      await _editBreak(item);
+    } else if (action == 'delete') {
+      await _deleteBreak(item);
+    }
+  }
+
+  Future<String?> _showEventActions({
+    required String title,
+    required String detail,
+    String? syncError,
+  }) => showModalBottomSheet<String>(
+    context: context,
+    showDragHandle: true,
+    builder: (context) => SafeArea(
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text(title),
+              subtitle: Text(
+                syncError == null ? detail : '$detail\n$syncError',
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.edit_outlined),
+              title: const Text('Редагувати'),
+              onTap: () => Navigator.pop(context, 'edit'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete_outline),
+              title: const Text('Видалити'),
+              onTap: () => Navigator.pop(context, 'delete'),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+
+  Future<void> _addAppointment({DateTime? date, TimeOfDay? time}) async {
+    if (_masterId == null) {
       _showMessage('Спочатку синхронізуйте список майстрів');
       return;
     }
-    await _editAppointment(null, initialDate: DateTime.now());
+    await _editAppointment(
+      null,
+      initialDate: date ?? _visibleStart,
+      initialTime: time,
+    );
   }
 
   Future<void> _editAppointment(
     CalendarAppointment? appointment, {
     DateTime? initialDate,
+    TimeOfDay? initialTime,
   }) async {
     final masterId = appointment?.masterId ?? _masterId;
     if (masterId == null) {
@@ -289,15 +422,42 @@ class _CalendarScreenState extends State<CalendarScreen>
     }
     final draft = await showDialog<AppointmentDraft>(
       context: context,
+      barrierDismissible: false,
       builder: (_) => AppointmentEditor(
         database: widget.syncService.database,
         initialDate: initialDate ??
             DateTime.tryParse(appointment?.date ?? '') ??
             DateTime.now(),
+        initialTime: initialTime,
         appointment: appointment,
+        onSaveWeekly: appointment == null
+            ? (draft) async {
+                await widget.syncService.saveWeeklyAppointments(
+                  dates: draft.weeklyDates!,
+                  masterId: masterId,
+                  clientName: draft.clientName,
+                  phone: draft.phone,
+                  service: draft.service,
+                  serviceIds: draft.serviceIds,
+                  clientId: draft.clientId,
+                  startTime: draft.startTime,
+                  durationMin: draft.durationMin,
+                  notes: draft.notes,
+                  appointmentStatus: draft.status,
+                );
+              }
+            : null,
       ),
     );
     if (draft == null || !mounted) return;
+    if (draft.weeklyDates case final dates?) {
+      await _reloadCache();
+      final count = dates.items.length;
+      _showMessage(widget.syncService.status.value.isOnline
+          ? 'Записів збережено на телефоні: $count. Синхронізуємо…'
+          : 'Записів збережено на телефоні: $count. Надішлемо, коли з’явиться мережа.');
+      return;
+    }
     final conflict = _findLocalConflict(draft, masterId, appointment?.localId);
     if (conflict != null) {
       final continueSaving = await showDialog<bool>(
@@ -373,7 +533,7 @@ class _CalendarScreenState extends State<CalendarScreen>
     );
   }
 
-  Future<void> _addBreak() => _editBreak(null, initialDate: DateTime.now());
+  Future<void> _addBreak() => _editBreak(null, initialDate: _visibleStart);
 
   Future<void> _editBreak(CalendarBreak? item, {DateTime? initialDate}) async {
     final masterId = item?.masterId ?? _masterId;
@@ -539,12 +699,12 @@ class _SyncBanner extends StatelessWidget {
     final label = status.failedCount > 0
         ? 'Потрібна увага: ${status.failedCount} · очікує ${status.pendingCount}'
         : status.pendingCount > 0
-            ? 'На телефоні збережено · очікує синхронізації: ${status.pendingCount}'
-            : status.isSyncing
-                ? 'Синхронізуємо…'
-                : status.isOnline
-                    ? 'Синхронізовано'
-                    : 'Офлайн · показуємо дані телефона';
+        ? 'На телефоні збережено · очікує синхронізації: ${status.pendingCount}'
+        : status.isSyncing
+        ? 'Синхронізуємо…'
+        : status.isOnline
+        ? 'Синхронізовано'
+        : 'Офлайн · показуємо дані телефона';
     final lastSync = status.lastSyncAt == null
         ? 'Ще не синхронізовано'
         : 'Остання синхронізація ${DateFormat('dd.MM HH:mm').format(status.lastSyncAt!.toLocal())}';
@@ -589,159 +749,4 @@ class _SyncBanner extends StatelessWidget {
       ),
     );
   }
-}
-
-class _DaySection extends StatelessWidget {
-  const _DaySection({
-    required this.date,
-    required this.appointments,
-    required this.breaks,
-    required this.onAppointmentTap,
-    required this.onAppointmentDelete,
-    required this.onBreakTap,
-    required this.onBreakDelete,
-  });
-
-  final DateTime date;
-  final List<CalendarAppointment> appointments;
-  final List<CalendarBreak> breaks;
-  final ValueChanged<CalendarAppointment> onAppointmentTap;
-  final ValueChanged<CalendarAppointment> onAppointmentDelete;
-  final ValueChanged<CalendarBreak> onBreakTap;
-  final ValueChanged<CalendarBreak> onBreakDelete;
-
-  @override
-  Widget build(BuildContext context) {
-    final events = <({String time, Widget widget})>[
-      ...appointments.map(
-        (item) => (
-          time: item.startTime,
-          widget: _AppointmentTile(
-            item: item,
-            onTap: () => onAppointmentTap(item),
-            onDelete: () => onAppointmentDelete(item),
-          ),
-        ),
-      ),
-      ...breaks.map(
-        (item) => (
-          time: item.startTime,
-          widget: _BreakTile(
-            item: item,
-            onTap: () => onBreakTap(item),
-            onDelete: () => onBreakDelete(item),
-          ),
-        ),
-      ),
-    ]..sort((a, b) => a.time.compareTo(b.time));
-
-    return Card(
-      margin: const EdgeInsets.only(bottom: 12),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              DateFormat('EEEE, dd.MM', 'uk').format(date),
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 8),
-            if (events.isEmpty)
-              Text(
-                'Немає записів',
-                style: TextStyle(color: Theme.of(context).colorScheme.outline),
-              )
-            else
-              ...events.map((event) => event.widget),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _AppointmentTile extends StatelessWidget {
-  const _AppointmentTile({
-    required this.item,
-    required this.onTap,
-    required this.onDelete,
-  });
-
-  final CalendarAppointment item;
-  final VoidCallback onTap;
-  final VoidCallback onDelete;
-
-  @override
-  Widget build(BuildContext context) {
-    final color = item.syncError != null
-        ? Theme.of(context).colorScheme.error
-        : Theme.of(context).colorScheme.primary;
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
-      leading: Icon(
-        item.isPending ? Icons.cloud_upload_outlined : Icons.event_available,
-        color: color,
-      ),
-      title: Text('${item.startTime} · ${item.clientName}'),
-      subtitle: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            '${item.service} · ${item.durationMin} хв · ${_statusLabel(item.status)}',
-          ),
-          if (item.syncError != null)
-            Text(
-              item.syncError!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
-        ],
-      ),
-      trailing: IconButton(
-        tooltip: 'Видалити запис',
-        onPressed: onDelete,
-        icon: const Icon(Icons.delete_outline),
-      ),
-      onTap: onTap,
-    );
-  }
-
-  String _statusLabel(String value) =>
-      const {
-        'scheduled': 'Заплановано',
-        'confirmed': 'Підтверджено',
-        'completed': 'Виконано',
-        'cancelled': 'Скасовано',
-        'no_show': 'Не прийшов',
-      }[value] ??
-      value;
-}
-
-class _BreakTile extends StatelessWidget {
-  const _BreakTile({
-    required this.item,
-    required this.onTap,
-    required this.onDelete,
-  });
-
-  final CalendarBreak item;
-  final VoidCallback onTap;
-  final VoidCallback onDelete;
-
-  @override
-  Widget build(BuildContext context) => ListTile(
-        contentPadding: EdgeInsets.zero,
-        leading: Icon(
-          item.isPending ? Icons.cloud_upload_outlined : Icons.block,
-          color: Theme.of(context).colorScheme.tertiary,
-        ),
-        title: Text('${item.startTime}-${item.endTime} · ${item.label}'),
-        subtitle: Text(item.syncError ?? 'Зайнятий час'),
-        trailing: IconButton(
-          tooltip: 'Видалити блокування',
-          onPressed: onDelete,
-          icon: const Icon(Icons.delete_outline),
-        ),
-        onTap: onTap,
-      );
 }

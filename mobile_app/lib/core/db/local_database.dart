@@ -7,6 +7,7 @@ import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../features/calendar/calendar_models.dart';
+import '../../features/calendar/weekly_appointment_dates.dart';
 
 /// Local source of truth for the mobile calendar and its durable sync queue.
 class LocalDatabase {
@@ -150,6 +151,149 @@ class LocalDatabase {
     required int? baseVersion,
   }) async {
     final db = await database;
+    return db.transaction(
+      (txn) => _saveAppointment(
+        txn,
+        localId: localId,
+        serverId: serverId,
+        masterId: masterId,
+        clientName: clientName,
+        phone: phone,
+        service: service,
+        serviceIds: serviceIds,
+        clientId: clientId,
+        date: date,
+        startTime: startTime,
+        durationMin: durationMin,
+        notes: notes,
+        status: status,
+        baseVersion: baseVersion,
+      ),
+    );
+  }
+
+  /// Saves all occurrences and their independent sync mutations or none at
+  /// all. The server still validates each occurrence against its live schedule.
+  Future<List<CalendarAppointment>> saveWeeklyAppointments({
+    required WeeklyAppointmentDates dates,
+    required int masterId,
+    required String clientName,
+    required String phone,
+    required String service,
+    required List<int> serviceIds,
+    required int? clientId,
+    required String startTime,
+    required int durationMin,
+    required String notes,
+    required String status,
+  }) async {
+    final entries = dates.isoDates;
+    final db = await database;
+    final start = _timeMinutes(startTime);
+    if (durationMin < 5 || durationMin > 600 || start + durationMin > 1440) {
+      throw ArgumentError('A weekly appointment must end on the same day.');
+    }
+    final clientRef = clientId == null ? _uuid.v4() : null;
+    return db.transaction((txn) async {
+      final conflicts = await _weeklyConflicts(
+        txn,
+        dates: entries,
+        masterId: masterId,
+        start: start,
+        end: start + durationMin,
+      );
+      if (conflicts.isNotEmpty) {
+        throw WeeklyAppointmentConflict(conflicts);
+      }
+      final appointments = <CalendarAppointment>[];
+      for (final date in entries) {
+        appointments.add(await _saveAppointment(
+          txn,
+          localId: null,
+          serverId: null,
+          masterId: masterId,
+          clientName: clientName,
+          phone: phone,
+          service: service,
+          serviceIds: serviceIds,
+          clientId: clientId,
+          date: date,
+          startTime: startTime,
+          durationMin: durationMin,
+          notes: notes,
+          status: status,
+          baseVersion: null,
+          seriesClientRef: clientRef,
+        ));
+      }
+      return appointments;
+    });
+  }
+
+  Future<List<String>> _weeklyConflicts(
+    Transaction txn, {
+    required List<String> dates,
+    required int masterId,
+    required int start,
+    required int end,
+  }) async {
+    final args = <Object?>[masterId, ...dates];
+    final placeholders = List.filled(dates.length, '?').join(',');
+    final appointments = await txn.query(
+      'appointments_cache',
+      columns: ['appt_date', 'start_time', 'duration_min'],
+      where:
+          'deleted_at IS NULL AND master_id=? AND appt_date IN ($placeholders)',
+      whereArgs: args,
+    );
+    final breaks = await txn.query(
+      'breaks_cache',
+      columns: ['break_date', 'start_time', 'end_time'],
+      where:
+          'deleted_at IS NULL AND master_id=? AND break_date IN ($placeholders)',
+      whereArgs: args,
+    );
+    final conflicts = <String>{};
+    for (final row in appointments) {
+      final otherStart = _timeMinutes(row['start_time'] as String);
+      final otherEnd = otherStart + (row['duration_min'] as int);
+      if (start < otherEnd && end > otherStart) {
+        conflicts.add(row['appt_date'] as String);
+      }
+    }
+    for (final row in breaks) {
+      final otherStart = _timeMinutes(row['start_time'] as String);
+      final otherEnd = _timeMinutes(row['end_time'] as String);
+      if (start < otherEnd && end > otherStart) {
+        conflicts.add(row['break_date'] as String);
+      }
+    }
+    return conflicts.toList()..sort();
+  }
+
+  int _timeMinutes(String value) {
+    final parts = value.split(':');
+    return int.parse(parts[0]) * 60 + int.parse(parts[1]);
+  }
+
+  Future<CalendarAppointment> _saveAppointment(
+    Transaction txn, {
+    required String? localId,
+    required int? serverId,
+    required int masterId,
+    required String clientName,
+    required String phone,
+    required String service,
+    required List<int> serviceIds,
+    required int? clientId,
+    required String date,
+    required String startTime,
+    required int durationMin,
+    required String notes,
+    required String status,
+    required int? baseVersion,
+    String? seriesClientRef,
+  }) async {
     final key = localId ?? _uuid.v4();
     final mutationId = _uuid.v4();
     final values = <String, Object?>{
@@ -170,64 +314,74 @@ class LocalDatabase {
       'deleted_at': null,
       'version': baseVersion ?? 0,
     };
-    await db.transaction((txn) async {
-      final known = await _knownServerBooking(txn, 'appointments_cache', key);
-      if (serverId == null && known.$1 != null) {
-        serverId = known.$1;
-        baseVersion = known.$2;
-        values['server_id'] = serverId;
-        values['version'] = baseVersion ?? 0;
+    final known = await _knownServerBooking(txn, 'appointments_cache', key);
+    if (serverId == null && known.$1 != null) {
+      serverId = known.$1;
+      baseVersion = known.$2;
+      values['server_id'] = serverId;
+      values['version'] = baseVersion ?? 0;
+    }
+    await txn.insert(
+      'appointments_cache',
+      values,
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    final pending = await txn.query(
+      'pending_changes',
+      columns: ['action', 'data_json'],
+      where: 'entity_type=? AND local_id=?',
+      whereArgs: ['appointments', key],
+      limit: 1,
+    );
+    final action = serverId == null ||
+            (pending.isNotEmpty && pending.first['action'] == 'create')
+        ? 'create'
+        : 'update';
+    final data = <String, Object?>{
+      'uuid': key,
+      'master_id': masterId,
+      'client_id': clientId,
+      'client_name': clientName.trim(),
+      'phone': phone.trim(),
+      'service': service.trim(),
+      'service_ids': serviceIds,
+      'appt_date': date,
+      'start_time': startTime,
+      'duration_min': durationMin,
+      'notes': notes.trim(),
+      'status': status,
+      'version': baseVersion,
+    };
+    // Preserve the client identity when the same queued occurrence is edited
+    // before delivery, but not if the user chose or typed a different client.
+    if (seriesClientRef == null && clientId == null && pending.isNotEmpty) {
+      final previous = jsonDecode(pending.first['data_json'] as String) as Map;
+      if (previous['client_name'] == clientName.trim() &&
+          previous['phone'] == phone.trim()) {
+        seriesClientRef = previous['series_client_ref'] as String?;
       }
-      await txn.insert(
-        'appointments_cache',
-        values,
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
-      final pending = await txn.query(
-        'pending_changes',
-        columns: ['action'],
-        where: 'entity_type=? AND local_id=?',
-        whereArgs: ['appointments', key],
-        limit: 1,
-      );
-      final action = serverId == null ||
-              (pending.isNotEmpty && pending.first['action'] == 'create')
-          ? 'create'
-          : 'update';
-      final data = <String, Object?>{
-        'uuid': key,
-        'master_id': masterId,
-        'client_id': clientId,
-        'client_name': clientName.trim(),
-        'phone': phone.trim(),
-        'service': service.trim(),
-        'service_ids': serviceIds,
-        'appt_date': date,
-        'start_time': startTime,
-        'duration_min': durationMin,
-        'notes': notes.trim(),
-        'status': status,
-        'version': baseVersion,
-      };
-      await _putPending(
-        txn,
-        entityType: 'appointments',
-        localId: key,
-        serverId: serverId,
-        action: action,
-        mutationId: mutationId,
-        baseVersion: baseVersion,
-        data: data,
-      );
-      await _insertSyncEvent(
-        txn,
-        eventType: 'saved_local',
-        entityType: 'appointments',
-        localId: key,
-        operationId: mutationId,
-        description: '$date $startTime · збережено на телефоні',
-      );
-    });
+    }
+    if (clientId == null && seriesClientRef != null) {
+      data['series_client_ref'] = seriesClientRef;
+    }
+    await _putPending(
+      txn,
+      entityType: 'appointments',
+      localId: key,
+      serverId: serverId,
+      action: action,
+      mutationId: mutationId,
+      baseVersion: baseVersion,
+      data: data,
+    );
+    await _insertSyncEvent(
+      txn,
+      eventType: 'saved_local',
+      entityType: 'appointments',
+      localId: key,
+      operationId: mutationId,
+      description: '$date $startTime · збережено на телефоні',
+    );
     return CalendarAppointment(
       localId: key,
       serverId: serverId,
