@@ -11,6 +11,7 @@ from threading import Barrier
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
@@ -120,6 +121,97 @@ class AppointmentAuditApiTests(TestCase):
         for marker in ("NameSentinel", "NoteSentinel", "+380501234567", "Чистка шкіри",
                        self.admin.cookies.get("token"), self.master.cookies.get("token")):
             self.assertNotIn(marker, rendered)
+
+    def test_weekly_mobile_occurrences_reuse_one_new_no_phone_client(self):
+        series_ref = str(uuid4())
+        other_ref = str(uuid4())
+        for idx, (day, ref) in enumerate((
+            ("2030-03-27", series_ref), ("2030-04-03", series_ref),
+            ("2030-04-10", other_ref), ("2030-04-17", series_ref),
+        )):
+            row = self.appointment(phone="", appt_date=day,
+                                   uuid=f"weekly-appointment-{idx}", series_client_ref=ref)
+            first = self.push("create", f"weekly-mutation-{idx}", **row)
+            self.assertEqual(first["errors"], [])
+            replay = self.push("create", f"weekly-mutation-{idx}", **row)
+            self.assertEqual(replay["mappings"], first["mappings"])
+        rows = self.main.turso("SELECT client_id FROM appointments ORDER BY appt_date")
+        client_ids = [row["client_id"] for row in rows]
+        self.assertIsNotNone(client_ids[0])
+        self.assertEqual(client_ids[0], client_ids[1])
+        self.assertEqual(client_ids[0], client_ids[3])
+        self.assertNotEqual(client_ids[0], client_ids[2])
+        clients = self.main.turso("SELECT uuid FROM clients")
+        self.assertEqual(len(clients), 2)
+        self.assertNotIn(series_ref, [row["uuid"] for row in clients])
+
+    def test_edit_before_client_pull_retains_only_the_same_weekly_client(self):
+        init = self.appointment(
+            phone="", uuid="weekly-edit-appointment", series_client_ref=str(uuid4()),
+        )
+        first = self.push("create", "weekly-edit-create", **init)
+        self.assertEqual(first["errors"], [])
+        appointment_id = first["mappings"]["appointments"][0]["server_id"]
+        original_id = self.main.turso("SELECT client_id FROM appointments WHERE id=?", [appointment_id])[0]["client_id"]
+
+        # The create ACK includes the appointment version but no client ID.
+        # The next pull has not returned, so this ordinary edit knows neither
+        # the server-side client ID nor the already-cleared outbox reference.
+        result = self.push(
+            "update", "weekly-edit-pre-pull", appointment_id=appointment_id,
+            version=1, client_id=None, client_name=init["client_name"], phone="", start_time="11:00",
+        )
+        self.assertEqual(result["errors"], [])
+        row = self.main.turso("SELECT client_id,start_time FROM appointments WHERE id=?", [appointment_id])[0]
+        self.assertEqual(row, {"client_id": original_id, "start_time": "11:00"})
+        self.assertEqual(len(self.main.turso("SELECT id FROM clients")), 1)
+
+        explicit_id = self.main.turso_exec(
+            "INSERT INTO clients (first_name,phone,uuid) VALUES (?,?,?)",
+            ["Обраний інший", "", str(uuid4())],
+        )
+        result = self.push(
+            "update", "weekly-edit-explicit", appointment_id=appointment_id,
+            version=2, client_id=explicit_id, client_name=init["client_name"], phone="",
+        )
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(
+            self.main.turso("SELECT client_id FROM appointments WHERE id=?", [appointment_id])[0]["client_id"],
+            explicit_id,
+        )
+
+        second = self.push(
+            "create", "weekly-edit-second-create", **{
+                **init, "uuid": "weekly-edit-second-appointment", "appt_date": "2030-04-03",
+            },
+        )
+        self.assertEqual(second["errors"], [])
+        second_id = second["mappings"]["appointments"][0]["server_id"]
+        result = self.push(
+            "update", "weekly-edit-changed-name", appointment_id=second_id,
+            version=1, client_id=None, client_name="Інший клієнт", phone="",
+        )
+        self.assertEqual(result["errors"], [])
+        result_id = self.main.turso(
+            "SELECT client_id FROM appointments WHERE id=?", [second_id]
+        )[0]["client_id"]
+        self.assertNotIn(result_id, (None, original_id, explicit_id))
+        self.assertEqual(len(self.main.turso("SELECT id FROM clients")), 3)
+
+    def test_weekly_reference_rejects_invalid_key_and_preserves_master_permissions(self):
+        valid_ref = str(uuid4())
+        # Owner of another profile cannot create slots for that profile by
+        # supplying a valid-looking series reference.
+        other = self.admin.post("/api/masters", json={"name": "Інший профіль"}).json()
+        denied = self.push("create", "weekly-denied", **self.appointment(
+            phone="", master_id=int(other["id"]), uuid="denied-appointment", series_client_ref=valid_ref,
+        ))
+        self.assertEqual(denied["errors"][0]["status_code"], 403)
+        bad = self.push("create", "weekly-bad-ref", **self.appointment(
+            phone="", uuid="bad-appointment", series_client_ref="not-a-uuid",
+        ))
+        self.assertEqual(bad["errors"][0]["status_code"], 400)
+        self.assertEqual(self.main.turso("SELECT id FROM clients"), [])
 
     def test_moving_time_or_day_is_distinct_from_edit_and_cancel_takes_precedence(self):
         appointment_id = self.web_create()["id"]

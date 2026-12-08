@@ -1268,7 +1268,7 @@ def pushed_server_version(table: str, server_id: int):
     rows = turso(f"SELECT version FROM {table} WHERE id=?", [server_id])
     return int(rows[0].get("version") or 0) if rows else None
 
-def ensure_push_client(data: Dict[str, Any]):
+def ensure_push_client(data: Dict[str, Any], master_id: int):
     client_id = data.get("client_id")
     if client_id:
         rows = turso("SELECT id FROM clients WHERE id=?", [int(client_id)])
@@ -1285,6 +1285,37 @@ def ensure_push_client(data: Dict[str, Any]):
     name_parts = client_name.split(None, 1)
     first_name = name_parts[0] if name_parts else client_name
     last_name = name_parts[1] if len(name_parts) > 1 else ""
+    series_ref = data.get("series_client_ref")
+    if series_ref is not None:
+        # This private reference is shared only by occurrences created together.
+        # Scope it to the authorized appointment owner and hash it so the
+        # client UUID distributed to other clients cannot be replayed as a key.
+        if not isinstance(series_ref, str) or len(series_ref) != 36:
+            raise HTTPException(400, "Некоректний ідентифікатор клієнта серії")
+        try:
+            reference = uuid_lib.UUID(series_ref)
+        except ValueError:
+            raise HTTPException(400, "Некоректний ідентифікатор клієнта серії") from None
+        if reference.version != 4 or str(reference) != series_ref:
+            raise HTTPException(400, "Некоректний ідентифікатор клієнта серії")
+        identity = hashlib.sha256(f"salon-series-client:v1:{master_id}:{reference}".encode()).hexdigest()
+        client_key = f"salon-series-client:{identity}"
+        # Atomic lookup-or-insert guard: multiple accepted occurrences, or
+        # simultaneous retries, must not create more than one client card.
+        created = turso_exec(
+            """INSERT INTO clients (first_name,last_name,phone,uuid,updated_at,version)
+               SELECT ?,?,?,?,datetime('now'),1
+               WHERE NOT EXISTS (SELECT 1 FROM clients WHERE uuid=?)
+               RETURNING id""",
+            [first_name or "Клієнт", last_name, phone, client_key, client_key],
+            return_rows=True,
+        )
+        if created:
+            return int(created[0]["id"])
+        rows = turso("SELECT id FROM clients WHERE uuid=? AND deleted_at IS NULL", [client_key])
+        if rows:
+            return int(rows[0]["id"])
+        raise HTTPException(409, "Картка клієнта цієї серії більше недоступна")
     cid = turso_exec(
         "INSERT INTO clients (first_name,last_name,phone,uuid,updated_at,version) VALUES (?,?,?,?,datetime('now'),1)",
         [first_name or "Клієнт", last_name, phone, str(uuid_lib.uuid4())],
@@ -1336,7 +1367,7 @@ def push_create_appointment(item: SyncPushItem, sess: dict):
     duration_min = int(data.get("duration_min") or 60)
     check_appointment_conflicts(master_id, data.get("appt_date"), data.get("start_time"), duration_min)
     selected_services, service_label = resolve_services(data.get("service_ids") or [], data.get("service") or "")
-    client_id = ensure_push_client(data)
+    client_id = ensure_push_client(data, master_id)
     uuid_value = client_uuid or str(uuid_lib.uuid4())
     inserted = turso_exec(
         """INSERT INTO appointments
@@ -1390,7 +1421,25 @@ def push_update_appointment(item: SyncPushItem, sess: dict):
     ensure_can_edit_master(master_id, sess)
     duration_min = int(data.get("duration_min") or existing.get("duration_min") or 60)
     check_appointment_conflicts(master_id, data.get("appt_date"), data.get("start_time"), duration_min, server_id)
-    client_id = ensure_push_client(data)
+    # A handset can edit immediately after its create is acknowledged but
+    # before the next pull has supplied the server-side client ID. Preserve
+    # this occurrence's own active series client for an unchanged identity;
+    # never infer a client from its display name or override an explicit ID.
+    existing_client_id = existing.get("client_id")
+    if (
+        data.get("client_id") is None
+        and data.get("series_client_ref") is None
+        and existing_client_id
+        and (data.get("client_name") or "").strip() == (existing.get("client_name") or "").strip()
+        and normalize_phone(data.get("phone") or "") == normalize_phone(existing.get("phone") or "")
+    ):
+        series_link = turso(
+            "SELECT id FROM clients WHERE id=? AND deleted_at IS NULL AND uuid GLOB 'salon-series-client:*'",
+            [int(existing_client_id)],
+        )
+        if series_link:
+            data["client_id"] = int(series_link[0]["id"])
+    client_id = ensure_push_client(data, master_id)
     has_service_update = "service_ids" in (item.data or {}) or "service" in (item.data or {})
     if has_service_update:
         selected_services, service_label = resolve_services(data.get("service_ids") or [], data.get("service") or "")
