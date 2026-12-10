@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite/sqflite.dart';
@@ -36,15 +37,58 @@ class LocalDatabase {
     return db;
   }
 
+  Future<bool> isPrimaryPhone() async =>
+      await getMeta('primary_phone_scope') != null;
+
+  Future<bool> isReplicaPhone() async =>
+      await getMeta('replica_phone') == 'yes';
+
+  Future<bool> enableReplicaPhone() async {
+    final db = await database;
+    return db.transaction((txn) async {
+      if (await _metaValue(txn, 'primary_phone_scope') != null) return false;
+      await _putMeta(txn, 'replica_phone', 'yes');
+      // Recover any rows intentionally skipped before the role was chosen.
+      await _putMeta(txn, 'last_sync_at', '');
+      return true;
+    });
+  }
+
+  Future<bool> enablePrimaryPhone() async {
+    final db = await database;
+    return db.transaction((txn) async {
+      final scope = await _metaValue(txn, 'account_scope');
+      final synced = await _metaValue(txn, 'last_sync_at');
+      if (scope == null ||
+          !scope.startsWith('master:') ||
+          DateTime.tryParse(synced ?? '') == null) return false;
+      await _putMeta(txn, 'primary_phone_scope', scope);
+      await _putMeta(txn, 'replica_phone', 'no');
+      return true;
+    });
+  }
+
+  Future<String?> _metaValue(DatabaseExecutor db, String key) async {
+    final rows = await db.query('sync_meta',
+        columns: ['value'], where: 'key=?', whereArgs: [key], limit: 1);
+    return rows.isEmpty ? null : rows.first['value'] as String?;
+  }
+
   /// Saves a full server snapshot while retaining edits waiting in the outbox.
   Future<void> saveBootstrap(Map<String, dynamic> payload) async {
     final db = await database;
     await db.transaction((txn) async {
+      final primary = await _metaValue(txn, 'primary_phone_scope') != null;
+      final replica = await _metaValue(txn, 'replica_phone') == 'yes';
       await _upsertReferenceRows(txn, 'masters_cache', payload['masters']);
       await _upsertReferenceRows(txn, 'services_cache', payload['services']);
-      await _upsertReferenceRows(txn, 'clients_cache', payload['clients']);
-      await _applyRemoteRows(txn, 'appointments', payload['appointments']);
-      await _applyRemoteRows(txn, 'breaks', payload['breaks']);
+      if (!primary)
+        await _upsertReferenceRows(txn, 'clients_cache', payload['clients'],
+            updateExisting: replica);
+      await _applyRemoteRows(txn, 'appointments', payload['appointments'],
+          protectPrimary: primary, updateExisting: replica);
+      await _applyRemoteRows(txn, 'breaks', payload['breaks'],
+          protectPrimary: primary, updateExisting: replica);
       await _putMeta(
         txn,
         'last_sync_at',
@@ -58,11 +102,17 @@ class LocalDatabase {
     final changes = payload['changes'] as Map? ?? const {};
     final db = await database;
     await db.transaction((txn) async {
+      final primary = await _metaValue(txn, 'primary_phone_scope') != null;
+      final replica = await _metaValue(txn, 'replica_phone') == 'yes';
       await _upsertReferenceRows(txn, 'masters_cache', changes['masters']);
       await _upsertReferenceRows(txn, 'services_cache', changes['services']);
-      await _upsertReferenceRows(txn, 'clients_cache', changes['clients']);
-      await _applyRemoteRows(txn, 'appointments', changes['appointments']);
-      await _applyRemoteRows(txn, 'breaks', changes['breaks']);
+      if (!primary)
+        await _upsertReferenceRows(txn, 'clients_cache', changes['clients'],
+            updateExisting: replica);
+      await _applyRemoteRows(txn, 'appointments', changes['appointments'],
+          protectPrimary: primary, updateExisting: replica);
+      await _applyRemoteRows(txn, 'breaks', changes['breaks'],
+          protectPrimary: primary, updateExisting: replica);
       await _putMeta(
         txn,
         'last_sync_at',
@@ -193,7 +243,6 @@ class LocalDatabase {
     if (durationMin < 5 || durationMin > 600 || start + durationMin > 1440) {
       throw ArgumentError('A weekly appointment must end on the same day.');
     }
-    final clientRef = clientId == null ? _uuid.v4() : null;
     return db.transaction((txn) async {
       final conflicts = await _weeklyConflicts(
         txn,
@@ -205,6 +254,9 @@ class LocalDatabase {
       if (conflicts.isNotEmpty) {
         throw WeeklyAppointmentConflict(conflicts);
       }
+      // Create one local client for the whole series, in the same transaction.
+      final selectedClient =
+          clientId ?? await _newLocalClient(txn, masterId, clientName, phone);
       final appointments = <CalendarAppointment>[];
       for (final date in entries) {
         appointments.add(await _saveAppointment(
@@ -216,14 +268,13 @@ class LocalDatabase {
           phone: phone,
           service: service,
           serviceIds: serviceIds,
-          clientId: clientId,
+          clientId: selectedClient,
           date: date,
           startTime: startTime,
           durationMin: durationMin,
           notes: notes,
           status: status,
           baseVersion: null,
-          seriesClientRef: clientRef,
         ));
       }
       return appointments;
@@ -276,6 +327,43 @@ class LocalDatabase {
     return int.parse(parts[0]) * 60 + int.parse(parts[1]);
   }
 
+  // Negative directory IDs are private to SQLite. The UUID is sent using
+  // the existing master-scoped, idempotent client reference in the API.
+  Future<int?> _newLocalClient(
+      Transaction txn, int masterId, String name, String phone,
+      {String? reference}) async {
+    final parts = name.trim().split(RegExp(r'\s+'));
+    if (name.trim().isEmpty && phone.trim().isEmpty) return null;
+    final next = (await txn.rawQuery(
+      'SELECT MIN(server_id) FROM clients_cache WHERE server_id < 0',
+    ))
+        .single
+        .values
+        .first as int?;
+    final id = (next ?? 0) - 1;
+    await txn.insert('clients_cache', {
+      'server_id': id,
+      'uuid': 'phone:$masterId:${reference ?? _uuid.v4()}',
+      'first_name': parts.first,
+      'last_name': parts.skip(1).join(' '),
+      'phone': phone.trim(),
+    });
+    return id;
+  }
+
+  Future<String?> _clientReference(
+      Transaction txn, int? id, int masterId) async {
+    if (id == null || id >= 0) return null;
+    final rows = await txn.query('clients_cache',
+        columns: ['uuid'], where: 'server_id=?', whereArgs: [id], limit: 1);
+    final prefix = 'phone:$masterId:';
+    final uuid = rows.isEmpty ? null : rows.first['uuid']?.toString();
+    if (uuid == null || !uuid.startsWith(prefix)) {
+      throw StateError('Локальну картку клієнта не знайдено.');
+    }
+    return uuid.substring(prefix.length);
+  }
+
   Future<CalendarAppointment> _saveAppointment(
     Transaction txn, {
     required String? localId,
@@ -292,16 +380,42 @@ class LocalDatabase {
     required String notes,
     required String status,
     required int? baseVersion,
-    String? seriesClientRef,
   }) async {
     final key = localId ?? _uuid.v4();
     final mutationId = _uuid.v4();
+    final pending = await txn.query(
+      'pending_changes',
+      columns: ['action', 'data_json'],
+      where: 'entity_type=? AND local_id=?',
+      whereArgs: ['appointments', key],
+      limit: 1,
+    );
+    String? oldClientRef;
+    if (clientId == null && pending.isNotEmpty) {
+      final old = jsonDecode(pending.first['data_json'] as String) as Map;
+      if (old['client_name'] == clientName.trim() &&
+          old['phone'] == phone.trim()) {
+        oldClientRef = old['series_client_ref'] as String?;
+      }
+    }
+    if (clientId == null && oldClientRef != null) {
+      final existing = await txn.query('clients_cache',
+          columns: ['server_id'],
+          where: 'uuid=? AND server_id < 0',
+          whereArgs: ['phone:$masterId:$oldClientRef'],
+          limit: 1);
+      if (existing.isNotEmpty) clientId = _asInt(existing.first['server_id']);
+    }
+    final localClientId = clientId ??
+        await _newLocalClient(txn, masterId, clientName, phone,
+            reference: oldClientRef);
+    final clientRef = await _clientReference(txn, localClientId, masterId);
     final values = <String, Object?>{
       'local_id': key,
       'server_id': serverId,
       'uuid': key,
       'master_id': masterId,
-      'client_id': clientId,
+      'client_id': localClientId,
       'client_name': clientName.trim(),
       'phone': phone.trim(),
       'service': service.trim(),
@@ -326,13 +440,6 @@ class LocalDatabase {
       values,
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
-    final pending = await txn.query(
-      'pending_changes',
-      columns: ['action', 'data_json'],
-      where: 'entity_type=? AND local_id=?',
-      whereArgs: ['appointments', key],
-      limit: 1,
-    );
     final action = serverId == null ||
             (pending.isNotEmpty && pending.first['action'] == 'create')
         ? 'create'
@@ -340,7 +447,7 @@ class LocalDatabase {
     final data = <String, Object?>{
       'uuid': key,
       'master_id': masterId,
-      'client_id': clientId,
+      'client_id': clientRef == null ? localClientId : null,
       'client_name': clientName.trim(),
       'phone': phone.trim(),
       'service': service.trim(),
@@ -352,18 +459,7 @@ class LocalDatabase {
       'status': status,
       'version': baseVersion,
     };
-    // Preserve the client identity when the same queued occurrence is edited
-    // before delivery, but not if the user chose or typed a different client.
-    if (seriesClientRef == null && clientId == null && pending.isNotEmpty) {
-      final previous = jsonDecode(pending.first['data_json'] as String) as Map;
-      if (previous['client_name'] == clientName.trim() &&
-          previous['phone'] == phone.trim()) {
-        seriesClientRef = previous['series_client_ref'] as String?;
-      }
-    }
-    if (clientId == null && seriesClientRef != null) {
-      data['series_client_ref'] = seriesClientRef;
-    }
+    if (clientRef != null) data['series_client_ref'] = clientRef;
     await _putPending(
       txn,
       entityType: 'appointments',
@@ -386,7 +482,7 @@ class LocalDatabase {
       localId: key,
       serverId: serverId,
       masterId: masterId,
-      clientId: clientId,
+      clientId: localClientId,
       clientName: clientName.trim(),
       service: service.trim(),
       serviceIds: serviceIds,
@@ -1176,6 +1272,10 @@ class LocalDatabase {
       );
       final previous = rows.isEmpty ? null : rows.first['value'] as String?;
       if (previous != null && previous != scope) {
+        if (await _metaValue(txn, 'primary_phone_scope') != null) {
+          throw StateError(
+              'Основну базу телефона не можна замінити іншим профілем.');
+        }
         final pending = await txn.rawQuery(
           'SELECT COUNT(1) AS count FROM pending_changes',
         );
@@ -1434,15 +1534,38 @@ class LocalDatabase {
   Future<void> _upsertReferenceRows(
     DatabaseExecutor db,
     String table,
-    dynamic input,
-  ) async {
+    dynamic input, {
+    bool updateExisting = true,
+  }) async {
+    final ownedKeys = <String>{};
+    if (table == 'clients_cache') {
+      final locals = await db.query(table,
+          columns: ['uuid', 'phone'], where: 'server_id < 0');
+      for (final local in locals) {
+        final parts = local['uuid']?.toString().split(':') ?? const [];
+        if (parts.length == 3 && parts.first == 'phone') {
+          final hash = sha256.convert(
+              utf8.encode('salon-series-client:v1:${parts[1]}:${parts[2]}'));
+          ownedKeys.add('salon-series-client:$hash');
+        }
+        final phone = _phoneKey(local['phone']);
+        if (phone.isNotEmpty) ownedKeys.add('tel:$phone');
+      }
+    }
     for (final row in (input as List? ?? const []).whereType<Map>()) {
       final mapped = _mapReferenceRow(table, row);
       if (mapped['server_id'] == null) continue;
+      if (table == 'clients_cache' &&
+          (ownedKeys.contains(row['uuid']) ||
+              ownedKeys.contains('tel:${_phoneKey(row['phone'])}'))) {
+        continue;
+      }
       await db.insert(
         table,
         mapped,
-        conflictAlgorithm: ConflictAlgorithm.replace,
+        conflictAlgorithm: updateExisting
+            ? ConflictAlgorithm.replace
+            : ConflictAlgorithm.ignore,
       );
     }
   }
@@ -1450,8 +1573,10 @@ class LocalDatabase {
   Future<void> _applyRemoteRows(
     DatabaseExecutor db,
     String type,
-    dynamic input,
-  ) async {
+    dynamic input, {
+    required bool protectPrimary,
+    required bool updateExisting,
+  }) async {
     final table = _tableForType(type);
     if (table == null) return;
     for (final row in (input as List? ?? const []).whereType<Map>()) {
@@ -1486,6 +1611,18 @@ class LocalDatabase {
           );
         }
         continue;
+      }
+      if (protectPrimary) continue;
+      if (!updateExisting) {
+        if (row['deleted_at'] != null) continue;
+        final existing = await db.query(
+          '${table}_cache',
+          columns: ['local_id'],
+          where: 'server_id=? OR local_id=?',
+          whereArgs: [serverId, localId],
+          limit: 1,
+        );
+        if (existing.isNotEmpty) continue;
       }
       await db.insert(
         '${table}_cache',
@@ -1647,6 +1784,12 @@ class LocalDatabase {
       default:
         return null;
     }
+  }
+
+  String _phoneKey(Object? raw) {
+    final digits = (raw?.toString() ?? '').replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.length == 10 && digits.startsWith('0')) return '38$digits';
+    return digits;
   }
 
   int? _asInt(Object? value) {

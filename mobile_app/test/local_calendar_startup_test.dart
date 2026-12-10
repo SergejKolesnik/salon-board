@@ -11,13 +11,15 @@ import 'package:salon_board_mobile/core/sync/sync_status.dart';
 import 'package:salon_board_mobile/features/auth/login_screen.dart';
 import 'package:salon_board_mobile/features/calendar/calendar_models.dart';
 import 'package:salon_board_mobile/features/calendar/local_calendar_grid.dart';
+import 'package:salon_board_mobile/features/pwa/pwa_screen.dart';
+import 'package:salon_board_mobile/features/updates/mobile_update_service.dart';
 
 class _SlowApi implements ApiClient {
   int sessionRequests = 0;
   final incomplete = Completer<Map<String, dynamic>>();
 
   @override
-  Future<Map<String, dynamic>> openMobileSession() {
+  Future<Map<String, dynamic>> openMobileSession({int? expectedMasterId}) {
     sessionRequests++;
     return incomplete.future;
   }
@@ -31,9 +33,14 @@ class _SlowApi implements ApiClient {
 
 class _CachedDb implements LocalDatabase {
   @override
+  Future<bool> isPrimaryPhone() async => false;
+
+  @override
+  Future<bool> isReplicaPhone() async => false;
+  @override
   Future<List<Map<String, Object?>>> loadMasters() async => [
-    {'server_id': 7, 'name': 'Тест'},
-  ];
+        {'server_id': 7, 'name': 'Тест'},
+      ];
 
   @override
   Future<CachedSchedule> loadSchedule(DateTime start, DateTime end) async =>
@@ -73,14 +80,16 @@ class _OfflineSync implements SyncService {
     const SyncStatus(isOnline: false, isSyncing: false),
   );
 
+  final localDiagnostics = Completer<void>();
+
   @override
-  Future<void> hydrate() async {}
+  Future<void> hydrate() => localDiagnostics.future;
 
   @override
   Future<Map<String, Object?>> accountProfile() async => {
-    'role': 'master',
-    'master_id': 7,
-  };
+        'role': 'master',
+        'master_id': 7,
+      };
 
   @override
   Future<void> syncNow() async {}
@@ -89,20 +98,78 @@ class _OfflineSync implements SyncService {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-Widget offlineApp(_SlowApi api, _OfflineSync sync) => MaterialApp(
-  locale: const Locale('uk'),
-  supportedLocales: const [Locale('uk')],
-  localizationsDelegates: GlobalMaterialLocalizations.delegates,
-  home: LoginScreen(apiClient: api, syncService: sync),
-);
+class _Updates extends MobileUpdateService {
+  final downloading = Completer<String>();
+
+  @override
+  Future<MobileUpdate?> checkForUpdate() async => const MobileUpdate(
+        buildNumber: 7302,
+        versionName: 'test',
+        downloadUrl: 'https://example.test/app.apk',
+        sha256: 'fake-test',
+      );
+
+  @override
+  Future<String> download(MobileUpdate update) => downloading.future;
+}
+
+Widget _offlineApp(_SlowApi api, _OfflineSync sync) => MaterialApp(
+      locale: const Locale('uk'),
+      supportedLocales: const [Locale('uk')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      home: LoginScreen(apiClient: api, syncService: sync),
+    );
 
 void main() {
+  testWidgets(
+      'available update and suspended APK download do not block editing',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 780);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final api = _SlowApi();
+    final sync = _OfflineSync();
+    final updates = _Updates();
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('uk'),
+      supportedLocales: const [Locale('uk')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      home:
+          PwaScreen(apiClient: api, syncService: sync, updateService: updates),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    await tester.tap(find.byTooltip('Меню календаря'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Доступне оновлення'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Завантажити'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    final grid =
+        tester.widget<LocalCalendarGrid>(find.byType(LocalCalendarGrid));
+    final iso = DateFormat('yyyy-MM-dd').format(grid.start);
+    await tester.tap(find.byKey(ValueKey('calendar-slot-$iso-09:30')));
+    await tester.pumpAndSettle();
+    expect(
+        find.descendant(
+            of: find.byType(AlertDialog), matching: find.text('09:30')),
+        findsOneWidget);
+    expect(updates.downloading.isCompleted, isFalse);
+    updates.downloading.complete('/tmp/fake.apk');
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    sync.status.dispose();
+  });
+
   testWidgets(
     'warm launch shows local booking without a session or a network response',
     (tester) async {
       final api = _SlowApi();
       final sync = _OfflineSync();
-      await tester.pumpWidget(offlineApp(api, sync));
+      await tester.pumpWidget(_offlineApp(api, sync));
       await tester.pumpAndSettle();
       expect(find.byType(LocalCalendarGrid), findsOneWidget);
       expect(find.textContaining('Запис із телефона'), findsOneWidget);
@@ -123,16 +190,16 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       final api = _SlowApi();
       final sync = _OfflineSync();
-      await tester.pumpWidget(offlineApp(api, sync));
+      await tester.pumpWidget(_offlineApp(api, sync));
       await tester.pumpAndSettle();
       final grid = tester.widget<LocalCalendarGrid>(
         find.byType(LocalCalendarGrid),
       );
       final first = DateFormat('yyyy-MM-dd').format(grid.start);
-      final next = DateFormat('yyyy-MM-dd')
-          .format(addCalendarDays(grid.start, 1));
-      final fourth = DateFormat('yyyy-MM-dd')
-          .format(addCalendarDays(grid.start, 3));
+      final next =
+          DateFormat('yyyy-MM-dd').format(addCalendarDays(grid.start, 1));
+      final fourth =
+          DateFormat('yyyy-MM-dd').format(addCalendarDays(grid.start, 3));
       Finder heading(String iso) =>
           find.byKey(ValueKey('calendar-header-$iso'));
       expect(tester.getSize(heading(first)).width, closeTo(130, 0.01));
@@ -173,7 +240,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     final api = _SlowApi();
     final sync = _OfflineSync();
-    await tester.pumpWidget(offlineApp(api, sync));
+    await tester.pumpWidget(_offlineApp(api, sync));
     await tester.pumpAndSettle();
     final grid = tester.widget<LocalCalendarGrid>(
       find.byType(LocalCalendarGrid),

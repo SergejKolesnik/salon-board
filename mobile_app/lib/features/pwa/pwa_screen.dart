@@ -19,12 +19,14 @@ class PwaScreen extends StatefulWidget {
     required this.apiClient,
     required this.syncService,
     this.webOnly = false,
+    this.updateService,
     super.key,
   });
 
   final ApiClient apiClient;
   final SyncService syncService;
   final bool webOnly;
+  final MobileUpdateService? updateService;
 
   @override
   State<PwaScreen> createState() => _PwaScreenState();
@@ -32,7 +34,8 @@ class PwaScreen extends StatefulWidget {
 
 class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
   late final WebViewCookieManager _cookies = WebViewCookieManager();
-  final MobileUpdateService _updates = MobileUpdateService();
+  late final MobileUpdateService _updates =
+      widget.updateService ?? MobileUpdateService();
   static const MethodChannel _updateChannel = MethodChannel(
     'salon_board/updates',
   );
@@ -43,7 +46,9 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
   bool _checkingUpdate = false;
   bool _updatePromptOpen = false;
   bool _waitingForInstallPermission = false;
-  int? _deferredUpdateBuild;
+  bool _downloadingUpdate = false;
+  MobileUpdate? _availableUpdate;
+  String? _verifiedApkPath;
   int _lastRenderedSyncRevision = 0;
 
   @override
@@ -92,13 +97,27 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
     await _checkForUpdate();
   }
 
-  Future<void> _checkForUpdate() async {
-    if (_checkingUpdate || !mounted) return;
+  Future<void> _checkForUpdate({bool interactive = false}) async {
+    if (_checkingUpdate || _downloadingUpdate || !mounted) return;
     _checkingUpdate = true;
     try {
       final update = await _updates.checkForUpdate();
       if (!mounted) return;
-      if (update == null || _deferredUpdateBuild == update.buildNumber) return;
+      if (update?.buildNumber != _availableUpdate?.buildNumber) {
+        setState(() {
+          _availableUpdate = update;
+          _verifiedApkPath = null;
+        });
+      }
+      if (!interactive) return;
+      if (update == null) {
+        _showUpdateMessage('Установлено найновішу версію.');
+        return;
+      }
+      if (_verifiedApkPath != null) {
+        await _installVerifiedApk();
+        return;
+      }
       if (_updatePromptOpen) return;
       _updatePromptOpen = true;
       final shouldInstall = await showDialog<bool>(
@@ -106,7 +125,7 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
             builder: (context) => AlertDialog(
               title: const Text('Доступне оновлення'),
               content: Text(
-                'Версія ${update.versionName} готова до встановлення.',
+                'Можна завантажити версію ${update.versionName} у фоні.',
               ),
               actions: [
                 TextButton(
@@ -115,27 +134,47 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
                 ),
                 FilledButton(
                   onPressed: () => Navigator.pop(context, true),
-                  child: const Text('Оновити'),
+                  child: const Text('Завантажити'),
                 ),
               ],
             ),
           ) ??
           false;
       _updatePromptOpen = false;
-      if (shouldInstall && mounted) await _downloadAndInstall(update);
-      if (!shouldInstall) _deferredUpdateBuild = update.buildNumber;
+      if (shouldInstall && mounted) await _downloadUpdate(update);
     } catch (_) {
-      // Update checks must never block calendar use when the network is unavailable.
+      if (interactive) _showUpdateMessage('Не вдалося перевірити оновлення.');
     } finally {
       _updatePromptOpen = false;
       _checkingUpdate = false;
     }
   }
 
-  Future<void> _downloadAndInstall(MobileUpdate update) async {
+  Future<void> _downloadUpdate(MobileUpdate update) async {
+    if (_downloadingUpdate || !mounted) return;
+    setState(() => _downloadingUpdate = true);
+    _showUpdateMessage('Оновлення завантажується. Календар доступний.');
+    try {
+      final apkPath = await _updates.download(update);
+      if (!mounted) return;
+      setState(() => _verifiedApkPath = apkPath);
+      _showUpdateMessage(
+          'Оновлення готове. Встановіть його з меню, коли буде зручно.');
+    } catch (_) {
+      _showUpdateMessage(
+          'Не вдалося завантажити оновлення. Ваші записи не змінено.');
+    } finally {
+      if (mounted) setState(() => _downloadingUpdate = false);
+    }
+  }
+
+  Future<void> _installVerifiedApk() async {
+    final apkPath = _verifiedApkPath;
+    if (apkPath == null) return;
     if (!mounted) return;
     final canInstall =
         await _updateChannel.invokeMethod<bool>('canInstallPackages') ?? false;
+    if (!mounted) return;
     if (!canInstall) {
       final openSettings = await showDialog<bool>(
             context: context,
@@ -165,59 +204,28 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
       }
       return;
     }
-    var progressDialogOpen = true;
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const AlertDialog(
-        content: Row(
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(width: 20),
-            Expanded(child: Text('Завантажую оновлення…')),
-          ],
-        ),
-      ),
-    );
     try {
-      final apkPath = await _updates.download(update);
-      if (!mounted) return;
-      Navigator.of(context, rootNavigator: true).pop();
-      progressDialogOpen = false;
       final result = await OpenFilex.open(
         apkPath,
         type: 'application/vnd.android.package-archive',
       );
       if (result.type != ResultType.done && mounted) {
+        setState(() => _verifiedApkPath = null);
         _showUpdateMessage(
-          'Android не відкрив встановлювач. Спробуйте ще раз з меню «Оновити APK».',
-        );
+            'Android не відкрив встановлювач. Завантажте оновлення ще раз.');
       }
     } catch (_) {
-      if (mounted) {
-        if (progressDialogOpen)
-          Navigator.of(context, rootNavigator: true).maybePop();
-        _showUpdateMessage(
-          'Не вдалося завантажити оновлення. Ваші записи не змінено.',
-        );
-      }
+      if (mounted) setState(() => _verifiedApkPath = null);
+      _showUpdateMessage('Не вдалося відкрити встановлювач.');
     }
   }
 
   void _showUpdateMessage(String message) {
     if (!mounted) return;
-    showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        content: Text(message),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
-    );
+    final messenger = ScaffoldMessenger.of(context);
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 
   void _onSyncStatusChanged() {
@@ -356,7 +364,22 @@ class _PwaScreenState extends State<PwaScreen> with WidgetsBindingObserver {
     if (!widget.webOnly) {
       return CalendarScreen(
         syncService: widget.syncService,
-        onCheckForUpdate: () => unawaited(_checkForUpdate()),
+        onCheckForUpdate: () {
+          if (_downloadingUpdate) {
+            _showUpdateMessage('Оновлення ще завантажується.');
+          } else if (_verifiedApkPath != null) {
+            unawaited(_installVerifiedApk());
+          } else {
+            unawaited(_checkForUpdate(interactive: true));
+          }
+        },
+        updateMenuLabel: _downloadingUpdate
+            ? 'Оновлення завантажується'
+            : _verifiedApkPath != null
+                ? 'Встановити оновлення'
+                : _availableUpdate != null
+                    ? 'Доступне оновлення'
+                    : 'Перевірити оновлення',
       );
     }
     return Scaffold(

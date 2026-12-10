@@ -39,14 +39,13 @@ class _LoginScreenState extends State<LoginScreen> {
     });
 
     try {
-      await widget.syncService.hydrate();
       final profile = await widget.syncService.accountProfile();
       // A previously configured device can open its SQLite calendar without
       // a network round trip, even if the session cookie is missing or expired.
       if (!mounted) return;
       if (profile['role'] == 'master' && _asInt(profile['master_id']) != null) {
         _openCalendar();
-        unawaited(widget.syncService.syncNow());
+        unawaited(_startSync());
         return;
       }
 
@@ -61,7 +60,7 @@ class _LoginScreenState extends State<LoginScreen> {
       await widget.syncService.setAccountProfile(role, masterId);
       if (!mounted) return;
       _openCalendar();
-      unawaited(widget.syncService.syncNow());
+      unawaited(_startSync());
     } catch (error) {
       if (!mounted) return;
       setState(() {
@@ -69,6 +68,16 @@ class _LoginScreenState extends State<LoginScreen> {
         _error = _friendlyError(error);
       });
     }
+  }
+
+  Future<void> _startSync() async {
+    // Queue diagnostics and cloud access must never gate calendar startup.
+    try {
+      await widget.syncService.hydrate();
+    } catch (_) {
+      // The calendar reads its own local data independently.
+    }
+    await widget.syncService.syncNow();
   }
 
   @override

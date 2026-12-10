@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
 import '../../core/sync/sync_service.dart';
-import '../../core/sync/sync_status.dart';
 import '../diagnostics/sync_diagnostics_screen.dart';
 import 'appointment_editor.dart';
 import 'break_editor.dart';
@@ -15,11 +14,13 @@ class CalendarScreen extends StatefulWidget {
   const CalendarScreen({
     required this.syncService,
     this.onCheckForUpdate,
+    this.updateMenuLabel = 'Перевірити оновлення',
     super.key,
   });
 
   final SyncService syncService;
   final VoidCallback? onCheckForUpdate;
+  final String updateMenuLabel;
 
   @override
   State<CalendarScreen> createState() => _CalendarScreenState();
@@ -36,8 +37,10 @@ class _CalendarScreenState extends State<CalendarScreen>
   bool _isLoadingCache = true;
   int _cacheRequest = 0;
   bool _isAdmin = false;
+  bool _primaryPhone = false;
+  bool _replicaPhone = false;
   int? _masterId;
-  String? _lastStatusMessage;
+  int _lastSyncRevision = 0;
 
   @override
   void initState() {
@@ -66,11 +69,14 @@ class _CalendarScreenState extends State<CalendarScreen>
   Future<void> _loadProfileAndCache() async {
     final profile = await widget.syncService.accountProfile();
     final masters = await widget.syncService.database.loadMasters();
+    final primary = await widget.syncService.database.isPrimaryPhone();
+    final replica = await widget.syncService.database.isReplicaPhone();
     if (!mounted) return;
     setState(() {
       _isAdmin = profile['role'] == 'admin';
-      _masterId =
-          (profile['master_id'] as int?) ??
+      _primaryPhone = primary;
+      _replicaPhone = replica;
+      _masterId = (profile['master_id'] as int?) ??
           (masters.isNotEmpty ? masters.first['server_id'] as int? : null);
       _masters = masters;
     });
@@ -93,18 +99,11 @@ class _CalendarScreenState extends State<CalendarScreen>
 
   void _onSyncStatusChanged() {
     if (!mounted) return;
-    final value = widget.syncService.status.value;
+    final revision = widget.syncService.status.value.syncRevision;
+    if (revision == _lastSyncRevision) return;
+    _lastSyncRevision = revision;
     unawaited(_reloadCache());
     unawaited(_reloadMasters());
-    final message = value.message;
-    if (message != null && message != _lastStatusMessage) {
-      _lastStatusMessage = message;
-      if (message == 'Зміни синхронізовано з хмарою') {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Зміни синхронізовано з хмарою')),
-        );
-      }
-    }
   }
 
   Future<void> _reloadMasters() async {
@@ -160,19 +159,35 @@ class _CalendarScreenState extends State<CalendarScreen>
                         SyncDiagnosticsScreen(syncService: widget.syncService),
                   ),
                 );
+              } else if (choice == 'primary') {
+                unawaited(_enablePrimaryPhone());
+              } else if (choice == 'replica') {
+                unawaited(_enableReplicaPhone());
               } else if (choice == 'update') {
                 widget.onCheckForUpdate?.call();
               }
             },
             itemBuilder: (_) => [
+              PopupMenuItem(
+                value: 'primary',
+                enabled: !_primaryPhone,
+                child: Text(_primaryPhone
+                    ? 'Це основний телефон'
+                    : 'Зробити цей телефон основним'),
+              ),
+              if (!_primaryPhone && !_replicaPhone)
+                const PopupMenuItem(
+                  value: 'replica',
+                  child: Text('Це додатковий телефон'),
+                ),
               const PopupMenuItem(
                 value: 'diagnostics',
                 child: Text('Діагностика синхронізації'),
               ),
               if (widget.onCheckForUpdate != null)
-                const PopupMenuItem(
+                PopupMenuItem(
                   value: 'update',
-                  child: Text('Перевірити оновлення'),
+                  child: Text(widget.updateMenuLabel),
                 ),
             ],
           ),
@@ -183,13 +198,6 @@ class _CalendarScreenState extends State<CalendarScreen>
         bottom: false,
         child: Column(
           children: [
-            ValueListenableBuilder<SyncStatus>(
-              valueListenable: widget.syncService.status,
-              builder: (context, status, _) => _SyncBanner(
-                status: status,
-                onSync: widget.syncService.syncNow,
-              ),
-            ),
             _buildCalendarControls(today),
             Expanded(
               child: _isLoadingCache
@@ -352,35 +360,36 @@ class _CalendarScreenState extends State<CalendarScreen>
     required String title,
     required String detail,
     String? syncError,
-  }) => showModalBottomSheet<String>(
-    context: context,
-    showDragHandle: true,
-    builder: (context) => SafeArea(
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              title: Text(title),
-              subtitle: Text(
-                syncError == null ? detail : '$detail\n$syncError',
-              ),
+  }) =>
+      showModalBottomSheet<String>(
+        context: context,
+        showDragHandle: true,
+        builder: (context) => SafeArea(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ListTile(
+                  title: Text(title),
+                  subtitle: Text(
+                    syncError == null ? detail : '$detail\n$syncError',
+                  ),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.edit_outlined),
+                  title: const Text('Редагувати'),
+                  onTap: () => Navigator.pop(context, 'edit'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.delete_outline),
+                  title: const Text('Видалити'),
+                  onTap: () => Navigator.pop(context, 'delete'),
+                ),
+              ],
             ),
-            ListTile(
-              leading: const Icon(Icons.edit_outlined),
-              title: const Text('Редагувати'),
-              onTap: () => Navigator.pop(context, 'edit'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: const Text('Видалити'),
-              onTap: () => Navigator.pop(context, 'delete'),
-            ),
-          ],
+          ),
         ),
-      ),
-    ),
-  );
+      );
 
   Future<void> _addAppointment({DateTime? date, TimeOfDay? time}) async {
     if (_masterId == null) {
@@ -402,22 +411,6 @@ class _CalendarScreenState extends State<CalendarScreen>
     final masterId = appointment?.masterId ?? _masterId;
     if (masterId == null) {
       _showMessage('Не вдалося визначити майстра для запису');
-      return;
-    }
-    if (appointment?.hasServerConflict == true) {
-      final choice = await _showConflictDialog();
-      if (choice == 'cloud') {
-        await widget.syncService.database.useServerAppointment(
-          appointment!.localId,
-        );
-        await widget.syncService.hydrate();
-        await _reloadCache();
-      } else if (choice == 'local') {
-        await widget.syncService.database.keepLocalAppointment(
-          appointment!.localId,
-        );
-        unawaited(widget.syncService.syncNow());
-      }
       return;
     }
     final draft = await showDialog<AppointmentDraft>(
@@ -541,18 +534,6 @@ class _CalendarScreenState extends State<CalendarScreen>
       _showMessage('Спочатку синхронізуйте список майстрів');
       return;
     }
-    if (item?.hasServerConflict == true) {
-      final choice = await _showConflictDialog();
-      if (choice == 'cloud') {
-        await widget.syncService.database.useServerBreak(item!.localId);
-        await widget.syncService.hydrate();
-        await _reloadCache();
-      } else if (choice == 'local') {
-        await widget.syncService.database.keepLocalBreak(item!.localId);
-        unawaited(widget.syncService.syncNow());
-      }
-      return;
-    }
     final draft = await showDialog<BreakDraft>(
       context: context,
       builder: (_) => BreakEditor(
@@ -645,29 +626,71 @@ class _CalendarScreenState extends State<CalendarScreen>
     return null;
   }
 
-  Future<String?> _showConflictDialog() => showDialog<String>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Запис змінено в хмарі'),
-          content: const Text(
-            'На іншому пристрої цей запис уже оновили. Оберіть, яку версію залишити.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Пізніше'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(context, 'cloud'),
-              child: const Text('Взяти з хмари'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, 'local'),
-              child: const Text('Залишити з телефона'),
-            ),
-          ],
+  Future<void> _enableReplicaPhone() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('Це додатковий телефон?'),
+        content: const Text(
+          'На додатковому телефоні календар оновлюється з хмари. '
+          'Не обирайте цей режим на телефоні Оксани.',
         ),
-      );
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('Назад'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('Підтвердити'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final enabled = await widget.syncService.database.enableReplicaPhone();
+      if (!mounted || !enabled) return;
+      setState(() => _replicaPhone = true);
+      unawaited(widget.syncService.syncNow());
+    } catch (_) {
+      _showMessage('Не вдалося зберегти режим додаткового телефона.');
+    }
+  }
+
+  Future<void> _enablePrimaryPhone() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('Це телефон Оксани?'),
+        content: const Text(
+          'Календар і клієнти на цьому телефоні стануть основною базою. '
+          'Зміни, зроблені у вебверсії або на іншому телефоні, сюди не завантажуватимуться.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('Назад'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('Зробити основним'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final enabled = await widget.syncService.database.enablePrimaryPhone();
+      if (!mounted) return;
+      if (enabled) setState(() => _primaryPhone = true);
+      _showMessage(enabled
+          ? 'Це основний телефон'
+          : 'Спочатку потрібна одна успішна синхронізація.');
+    } catch (_) {
+      _showMessage('Не вдалося зберегти режим основного телефона.');
+    }
+  }
 
   void _showMessage(String message) {
     if (!mounted) return;
@@ -684,75 +707,5 @@ class _CalendarScreenState extends State<CalendarScreen>
     final parts = value.split(':');
     return (int.tryParse(parts.first) ?? 0) * 60 +
         (parts.length > 1 ? int.tryParse(parts[1]) ?? 0 : 0);
-  }
-}
-
-class _SyncBanner extends StatelessWidget {
-  const _SyncBanner({required this.status, required this.onSync});
-
-  final SyncStatus status;
-  final Future<void> Function() onSync;
-
-  @override
-  Widget build(BuildContext context) {
-    final color = status.failedCount > 0 || !status.isOnline
-        ? Colors.orangeAccent
-        : Colors.greenAccent;
-    final hasOtherPending = status.pendingCount > status.failedCount;
-    final attention = 'Потрібно звірити: ${status.failedCount}';
-    final label = status.failedCount > 0
-        ? (hasOtherPending
-            ? '$attention · решта в черзі: ${status.pendingCount - status.failedCount}'
-            : attention)
-        : status.pendingCount > 0
-            ? 'На телефоні збережено · очікує синхронізації: ${status.pendingCount}'
-            : status.isSyncing
-                ? 'Синхронізуємо…'
-                : status.isOnline
-                    ? 'Синхронізовано'
-                    : 'Офлайн · показуємо дані телефона';
-    final lastSync = status.lastSyncAt == null
-        ? 'Ще не синхронізовано'
-        : 'Остання синхронізація ${DateFormat('dd.MM HH:mm').format(status.lastSyncAt!.toLocal())}';
-    return Material(
-      color: Theme.of(context).colorScheme.surfaceContainerHighest,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        child: Row(
-          children: [
-            Icon(Icons.circle, size: 10, color: color),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  Text(lastSync, style: Theme.of(context).textTheme.bodySmall),
-                  if (status.error != null)
-                    Text(
-                      status.error!,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            if (status.isSyncing)
-              const SizedBox(
-                width: 20,
-                height: 20,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            else
-              IconButton(
-                tooltip: 'Синхронізувати зараз',
-                onPressed: onSync,
-                icon: const Icon(Icons.sync),
-              ),
-          ],
-        ),
-      ),
-    );
   }
 }

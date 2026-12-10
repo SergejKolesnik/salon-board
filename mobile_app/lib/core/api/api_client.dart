@@ -12,15 +12,16 @@ class ApiClient {
     defaultValue: 'https://salon-board.onrender.com',
   );
 
-  ApiClient()
-      : _dio = Dio(
-          BaseOptions(
-            baseUrl: baseUrl,
-            connectTimeout: const Duration(seconds: 12),
-            receiveTimeout: const Duration(seconds: 20),
-            headers: const {'Content-Type': 'application/json'},
-          ),
-        ) {
+  ApiClient({Dio? dio})
+      : _dio = dio ??
+            Dio(
+              BaseOptions(
+                baseUrl: baseUrl,
+                connectTimeout: const Duration(seconds: 12),
+                receiveTimeout: const Duration(seconds: 20),
+                headers: const {'Content-Type': 'application/json'},
+              ),
+            ) {
     _dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
@@ -32,7 +33,9 @@ class ApiClient {
         },
         onResponse: (response, handler) async {
           final setCookie = response.headers.value('set-cookie');
-          if (setCookie != null && setCookie.isNotEmpty) {
+          if (response.requestOptions.path != '/api/mobile/session' &&
+              setCookie != null &&
+              setCookie.isNotEmpty) {
             await _saveSessionCookie(setCookie);
           }
           handler.next(response);
@@ -55,13 +58,24 @@ class ApiClient {
     return response.data ?? <String, dynamic>{};
   }
 
-  Future<Map<String, dynamic>> openMobileSession() async {
+  Future<Map<String, dynamic>> openMobileSession(
+      {int? expectedMasterId}) async {
     // Render may need to start the server after an idle period.
     final response = await _dio.post<Map<String, dynamic>>(
       '/api/mobile/session',
       options: Options(receiveTimeout: _syncReceiveTimeout),
     );
-    return response.data ?? <String, dynamic>{};
+    final payload = response.data ?? <String, dynamic>{};
+    final masterId = int.tryParse(payload['master_id']?.toString() ?? '');
+    if (payload['role'] != 'master' ||
+        masterId == null ||
+        (expectedMasterId != null && masterId != expectedMasterId)) {
+      throw StateError(
+          'Хмара повернула інший профіль. Локальні записи не змінено.');
+    }
+    final cookie = response.headers.value('set-cookie');
+    if (cookie != null && cookie.isNotEmpty) await _saveSessionCookie(cookie);
+    return payload;
   }
 
   Future<List<dynamic>> masters() async {

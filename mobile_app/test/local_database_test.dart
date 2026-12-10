@@ -30,6 +30,7 @@ void main() {
   Future<CalendarAppointment> booking({
     CalendarAppointment? previous,
     String time = '10:00',
+    int? selectedClientId,
   }) =>
       database.saveAppointment(
         localId: previous?.localId,
@@ -39,7 +40,7 @@ void main() {
         phone: '',
         service: 'Тестова послуга',
         serviceIds: const [],
-        clientId: null,
+        clientId: selectedClientId,
         date: '2026-11-06',
         startTime: time,
         durationMin: 60,
@@ -79,6 +80,149 @@ void main() {
         notes: '',
         status: 'scheduled',
       );
+
+  Map<String, dynamic> remoteVisit(int id, String time,
+          {String? uuid, bool deleted = false}) =>
+      {
+        'id': id,
+        'uuid': uuid ?? 'test-visit-$id',
+        'master_id': 7,
+        'client_name': 'Тест',
+        'service': 'Тестова послуга',
+        'appt_date': '2026-11-06',
+        'start_time': time,
+        'duration_min': 60,
+        'version': deleted ? 3 : 2,
+        'deleted_at': deleted ? '2026-11-06T12:01:00Z' : null,
+      };
+
+  test('a new offline client is searchable and durable and can be reused',
+      () async {
+    await database.setAccountProfile('master', 7);
+    final original = await booking();
+    expect(original.clientId, isNegative);
+    final sentBefore = (await database.preparePushBatch()).single;
+    final first = jsonDecode(sentBefore['data_json'] as String) as Map;
+    expect(first['client_id'], isNull);
+    expect(first['series_client_ref'], isNotEmpty);
+    await database.close();
+    database = LocalDatabase();
+    final card = (await database.searchClients('Тест')).single;
+    expect(card.id, original.clientId);
+    expect((await database.preparePushBatch()).single['mutation_id'],
+        sentBefore['mutation_id']);
+    final next = await booking(time: '14:30', selectedClientId: card.id);
+    expect(next.clientId, original.clientId);
+    final batch = await database.preparePushBatch();
+    expect(batch, hasLength(2));
+    expect(
+        batch
+            .map((x) => (jsonDecode(x['data_json'] as String)
+                as Map)['series_client_ref'])
+            .toSet(),
+        {first['series_client_ref']});
+    expect((await database.searchClients('Тест')), hasLength(1));
+  });
+
+  test('primary keeps existing and queued v4 data despite cloud changes',
+      () async {
+    await database.setAccountProfile('master', 7);
+    final day = DateTime(2026, 11, 6);
+    await database.saveBootstrap({
+      'server_time': '2026-11-06T10:00:00Z',
+      'appointments': [remoteVisit(50, '12:30')],
+    });
+    final local = await booking();
+    final originalMutation = (await database.preparePushBatch()).single;
+    expect(await (await database.database).getVersion(), 4);
+    await database.close();
+    database = LocalDatabase();
+
+    // Any pull before mode selection must not wipe already visible bookings.
+    await database.applyPull({
+      'server_time': '2026-11-06T10:05:00Z',
+      'changes': {
+        'appointments': [
+          remoteVisit(50, '12:30', deleted: true),
+        ]
+      },
+    });
+    expect(await database.enablePrimaryPhone(), isTrue);
+    expect(await database.enableReplicaPhone(), isFalse);
+    await database.applyPushResult(
+      ack(local.localId, 1, 'create'),
+      sentBatch: [originalMutation],
+    );
+    await database.applyPull({
+      'server_time': '2026-11-06T11:00:00Z',
+      'changes': {
+        'appointments': [
+          remoteVisit(42, '19:30', uuid: local.localId, deleted: true),
+          remoteVisit(50, '16:30'),
+          remoteVisit(80, '17:30'),
+        ]
+      },
+    });
+    await expectLater(
+        database.setAccountProfile('master', 8), throwsStateError);
+    await database.close();
+    database = LocalDatabase();
+    expect(await database.isPrimaryPhone(), isTrue);
+    final restored = (await database.loadSchedule(day, day)).appointments;
+    expect(restored.map((x) => x.startTime), ['10:00', '12:30']);
+    expect((await database.searchClients('Тест')).single.id, local.clientId);
+    expect(await database.pendingCount(), 0);
+  });
+
+  test('an explicitly selected replica still accepts cloud moves and deletes',
+      () async {
+    await database.setAccountProfile('master', 7);
+    final day = DateTime(2026, 11, 6);
+    await database.saveBootstrap({
+      'server_time': '2026-11-06T10:00:00Z',
+      'appointments': [remoteVisit(50, '12:30')],
+    });
+    expect(await database.enableReplicaPhone(), isTrue);
+    await database.applyPull({
+      'server_time': '2026-11-06T11:00:00Z',
+      'changes': {
+        'appointments': [remoteVisit(50, '17:30')]
+      },
+    });
+    expect(
+        (await database.loadSchedule(day, day)).appointments.single.startTime,
+        '17:30');
+    await database.applyPull({
+      'server_time': '2026-11-06T12:00:00Z',
+      'changes': {
+        'appointments': [remoteVisit(50, '17:30', deleted: true)]
+      },
+    });
+    expect((await database.loadSchedule(day, day)).appointments, isEmpty);
+  });
+
+  test('the confirmed local calendar and its unsent edit survive reopening',
+      () async {
+    await database.setAccountProfile('master', 7);
+    final initial = await booking();
+    final sent = await database.preparePushBatch();
+    await database.applyPushResult(
+      ack(initial.localId, 3, 'create'),
+      sentBatch: sent,
+    );
+    final day = DateTime(2026, 11, 6);
+    final loaded = (await database.loadSchedule(day, day)).appointments.single;
+    await booking(previous: loaded, time: '13:30');
+
+    await database.close();
+    database = LocalDatabase();
+    final restored =
+        (await database.loadSchedule(day, day)).appointments.single;
+    expect(restored.localId, initial.localId);
+    expect(restored.startTime, '13:30');
+    expect(await database.accountProfile(), {'role': 'master', 'master_id': 7});
+    expect(await database.pendingCount(), 1);
+  });
 
   test('weekly dates stay on Wednesday across year and DST boundaries', () {
     final dates = WeeklyAppointmentDates(DateTime(2026, 12, 30, 15), 3);

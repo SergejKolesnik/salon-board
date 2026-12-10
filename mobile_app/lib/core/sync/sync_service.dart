@@ -204,6 +204,7 @@ class SyncService {
       if (pending.isNotEmpty) {
         final pushResult = await _apiClient.push(pending);
         await _database.applyPushResult(pushResult, sentBatch: pending);
+        _notifyLocalDataChanged();
         if (await _database.hasReadyUnsentChanges()) _syncAgain = true;
         pushedCount = ((pushResult['mappings'] as Map?)?.values ?? const [])
             .whereType<List>()
@@ -222,6 +223,7 @@ class SyncService {
         );
       }
 
+      _notifyLocalDataChanged();
       final pendingCount = await _database.pendingCount();
       final failedCount = await _database.failedCount();
       final lastSuccessfulSync = await _database.loadLastSyncAt();
@@ -237,7 +239,6 @@ class SyncService {
         lastSyncAt: lastSuccessfulSync,
         pendingCount: pendingCount,
         failedCount: failedCount,
-        syncRevision: status.value.syncRevision + 1,
         message: failedCount > 0
             ? 'Є зміни, які потребують уваги'
             : pushedCount > 0
@@ -251,13 +252,15 @@ class SyncService {
           error is DioException && error.response?.statusCode == 401;
       if (isUnauthorized && !retriedAfterSessionRefresh) {
         try {
-          final session = await _apiClient.openMobileSession();
-          final role = session['role']?.toString() ?? '';
-          final masterId = int.tryParse(session['master_id']?.toString() ?? '');
-          if (role != 'master' || masterId == null) {
-            throw StateError('Не вдалося відновити мобільний доступ.');
+          final profile = await _database.accountProfile();
+          final expectedMasterId = profile['master_id'] as int?;
+          if (profile['role'] != 'master' || expectedMasterId == null) {
+            throw StateError('Немає локального профілю для відновлення сесії.');
           }
-          await _database.setAccountProfile(role, masterId);
+          // Refresh only the pinned identity. A cloud change is not a local
+          // account switch and must never clear the calendar or the outbox.
+          await _apiClient.openMobileSession(
+              expectedMasterId: expectedMasterId);
           await _runSync(retriedAfterSessionRefresh: true);
           return;
         } catch (sessionError) {
@@ -294,6 +297,12 @@ class SyncService {
         _scheduleSyncRetry();
       }
     }
+  }
+
+  void _notifyLocalDataChanged() {
+    status.value = status.value.copyWith(
+      syncRevision: status.value.syncRevision + 1,
+    );
   }
 
   Future<void> _refreshQueueCounts() async {
