@@ -33,9 +33,6 @@ class _SlowApi implements ApiClient {
 
 class _CachedDb implements LocalDatabase {
   @override
-  Future<bool> isPrimaryPhone() async => false;
-
-  @override
   Future<bool> isReplicaPhone() async => false;
   @override
   Future<List<Map<String, Object?>>> loadMasters() async => [

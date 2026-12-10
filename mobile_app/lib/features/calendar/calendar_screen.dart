@@ -37,7 +37,6 @@ class _CalendarScreenState extends State<CalendarScreen>
   bool _isLoadingCache = true;
   int _cacheRequest = 0;
   bool _isAdmin = false;
-  bool _primaryPhone = false;
   bool _replicaPhone = false;
   int? _masterId;
   int _lastSyncRevision = 0;
@@ -69,12 +68,10 @@ class _CalendarScreenState extends State<CalendarScreen>
   Future<void> _loadProfileAndCache() async {
     final profile = await widget.syncService.accountProfile();
     final masters = await widget.syncService.database.loadMasters();
-    final primary = await widget.syncService.database.isPrimaryPhone();
     final replica = await widget.syncService.database.isReplicaPhone();
     if (!mounted) return;
     setState(() {
       _isAdmin = profile['role'] == 'admin';
-      _primaryPhone = primary;
       _replicaPhone = replica;
       _masterId = (profile['master_id'] as int?) ??
           (masters.isNotEmpty ? masters.first['server_id'] as int? : null);
@@ -159,8 +156,6 @@ class _CalendarScreenState extends State<CalendarScreen>
                         SyncDiagnosticsScreen(syncService: widget.syncService),
                   ),
                 );
-              } else if (choice == 'primary') {
-                unawaited(_enablePrimaryPhone());
               } else if (choice == 'replica') {
                 unawaited(_enableReplicaPhone());
               } else if (choice == 'update') {
@@ -168,14 +163,7 @@ class _CalendarScreenState extends State<CalendarScreen>
               }
             },
             itemBuilder: (_) => [
-              PopupMenuItem(
-                value: 'primary',
-                enabled: !_primaryPhone,
-                child: Text(_primaryPhone
-                    ? 'Це основний телефон'
-                    : 'Зробити цей телефон основним'),
-              ),
-              if (!_primaryPhone && !_replicaPhone)
+              if (!_replicaPhone)
                 const PopupMenuItem(
                   value: 'replica',
                   child: Text('Це додатковий телефон'),
@@ -655,40 +643,6 @@ class _CalendarScreenState extends State<CalendarScreen>
       unawaited(widget.syncService.syncNow());
     } catch (_) {
       _showMessage('Не вдалося зберегти режим додаткового телефона.');
-    }
-  }
-
-  Future<void> _enablePrimaryPhone() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialog) => AlertDialog(
-        title: const Text('Це телефон Оксани?'),
-        content: const Text(
-          'Календар і клієнти на цьому телефоні стануть основною базою. '
-          'Зміни, зроблені у вебверсії або на іншому телефоні, сюди не завантажуватимуться.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialog, false),
-            child: const Text('Назад'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialog, true),
-            child: const Text('Зробити основним'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-    try {
-      final enabled = await widget.syncService.database.enablePrimaryPhone();
-      if (!mounted) return;
-      if (enabled) setState(() => _primaryPhone = true);
-      _showMessage(enabled
-          ? 'Це основний телефон'
-          : 'Спочатку потрібна одна успішна синхронізація.');
-    } catch (_) {
-      _showMessage('Не вдалося зберегти режим основного телефона.');
     }
   }
 

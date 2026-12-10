@@ -37,33 +37,16 @@ class LocalDatabase {
     return db;
   }
 
-  Future<bool> isPrimaryPhone() async =>
-      await getMeta('primary_phone_scope') != null;
-
   Future<bool> isReplicaPhone() async =>
       await getMeta('replica_phone') == 'yes';
 
   Future<bool> enableReplicaPhone() async {
     final db = await database;
     return db.transaction((txn) async {
-      if (await _metaValue(txn, 'primary_phone_scope') != null) return false;
+      await _putMeta(txn, 'primary_phone_scope', '');
       await _putMeta(txn, 'replica_phone', 'yes');
       // Recover any rows intentionally skipped before the role was chosen.
       await _putMeta(txn, 'last_sync_at', '');
-      return true;
-    });
-  }
-
-  Future<bool> enablePrimaryPhone() async {
-    final db = await database;
-    return db.transaction((txn) async {
-      final scope = await _metaValue(txn, 'account_scope');
-      final synced = await _metaValue(txn, 'last_sync_at');
-      if (scope == null ||
-          !scope.startsWith('master:') ||
-          DateTime.tryParse(synced ?? '') == null) return false;
-      await _putMeta(txn, 'primary_phone_scope', scope);
-      await _putMeta(txn, 'replica_phone', 'no');
       return true;
     });
   }
@@ -78,8 +61,14 @@ class LocalDatabase {
   Future<void> saveBootstrap(Map<String, dynamic> payload) async {
     final db = await database;
     await db.transaction((txn) async {
-      final primary = await _metaValue(txn, 'primary_phone_scope') != null;
       final replica = await _metaValue(txn, 'replica_phone') == 'yes';
+      // Only the first successful import seeds a primary phone. If the
+      // bootstrap is requested again, do not allow it to replace local data.
+      final oldScope = await _metaValue(txn, 'primary_phone_scope');
+      final primary = !replica &&
+          ((oldScope?.isNotEmpty ?? false) ||
+              DateTime.tryParse(await _metaValue(txn, 'last_sync_at') ?? '') !=
+                  null);
       await _upsertReferenceRows(txn, 'masters_cache', payload['masters']);
       await _upsertReferenceRows(txn, 'services_cache', payload['services']);
       if (!primary)
@@ -102,8 +91,10 @@ class LocalDatabase {
     final changes = payload['changes'] as Map? ?? const {};
     final db = await database;
     await db.transaction((txn) async {
-      final primary = await _metaValue(txn, 'primary_phone_scope') != null;
       final replica = await _metaValue(txn, 'replica_phone') == 'yes';
+      // An existing configured handset is primary unless its owner explicitly
+      // opted into the additional-phone mode. Oksana need not select anything.
+      final primary = !replica;
       await _upsertReferenceRows(txn, 'masters_cache', changes['masters']);
       await _upsertReferenceRows(txn, 'services_cache', changes['services']);
       if (!primary)
@@ -1272,7 +1263,7 @@ class LocalDatabase {
       );
       final previous = rows.isEmpty ? null : rows.first['value'] as String?;
       if (previous != null && previous != scope) {
-        if (await _metaValue(txn, 'primary_phone_scope') != null) {
+        if (await _metaValue(txn, 'replica_phone') != 'yes') {
           throw StateError(
               'Основну базу телефона не можна замінити іншим профілем.');
         }

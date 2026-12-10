@@ -138,7 +138,7 @@ void main() {
     await database.close();
     database = LocalDatabase();
 
-    // Any pull before mode selection must not wipe already visible bookings.
+    // Upgrading without selecting a role must not wipe existing bookings.
     await database.applyPull({
       'server_time': '2026-11-06T10:05:00Z',
       'changes': {
@@ -147,8 +147,7 @@ void main() {
         ]
       },
     });
-    expect(await database.enablePrimaryPhone(), isTrue);
-    expect(await database.enableReplicaPhone(), isFalse);
+    expect(await database.isReplicaPhone(), isFalse);
     await database.applyPushResult(
       ack(local.localId, 1, 'create'),
       sentBatch: [originalMutation],
@@ -167,7 +166,7 @@ void main() {
         database.setAccountProfile('master', 8), throwsStateError);
     await database.close();
     database = LocalDatabase();
-    expect(await database.isPrimaryPhone(), isTrue);
+    expect(await database.isReplicaPhone(), isFalse);
     final restored = (await database.loadSchedule(day, day)).appointments;
     expect(restored.map((x) => x.startTime), ['10:00', '12:30']);
     expect((await database.searchClients('Тест')).single.id, local.clientId);
