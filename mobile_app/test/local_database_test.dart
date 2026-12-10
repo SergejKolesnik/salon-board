@@ -444,6 +444,64 @@ void main() {
     expect((await database.pendingChanges()).single['local_id'], saved.localId);
   });
 
+  test('recovers a stale pending row without replaying or losing the edit',
+      () async {
+    final initial = await booking();
+    await database.applyPushResult(ack(initial.localId, 1, 'create'));
+    final next = await booking(
+      previous: (await database.loadSchedule(
+              DateTime(2026, 11, 6), DateTime(2026, 11, 6)))
+          .appointments
+          .single,
+      time: '13:00',
+    );
+    final sent = await database.preparePushBatch();
+    await database.applyPushResult({
+      'errors': [
+        {
+          'type': 'appointment',
+          'local_id': next.localId,
+          'status_code': 409,
+          'detail': LocalDatabase.appointmentVersionConflict,
+        }
+      ],
+    }, sentBatch: sent);
+    expect(await database.retryFailedChanges(), 0);
+    expect(await database.preparePushBatch(), isEmpty);
+    expect(await database.pendingAppointmentConflictIds(), [42]);
+    await database.applyPull({
+      'server_time': '2026-11-06T12:00:00Z',
+      'changes': {
+        'appointments': [
+          {
+            'id': 42,
+            'uuid': 'different-canonical-id',
+            'master_id': 7,
+            'appt_date': '2026-11-06',
+            'start_time': '11:00',
+            'duration_min': 60,
+            'version': 2,
+            'last_mutation_id': 'server-edit',
+          },
+        ],
+      },
+    });
+    final pending = (await database.failedChanges()).single;
+    expect(jsonDecode(pending['remote_json'] as String)['start_time'], '11:00');
+    expect(jsonDecode(pending['data_json'] as String)['start_time'], '13:00');
+    expect(await database.pendingAppointmentConflictIds(), isEmpty);
+    await database.keepLocalAppointment(next.localId,
+        expectedRemote: '{}',
+        expectedMutation: pending['mutation_id'] as String);
+    expect(await database.preparePushBatch(), isEmpty);
+    await database.keepLocalAppointment(next.localId,
+        expectedRemote: pending['remote_json'] as String,
+        expectedMutation: pending['mutation_id'] as String);
+    final resent = (await database.preparePushBatch()).single;
+    expect(jsonDecode(resent['data_json'] as String)['version'], 2);
+    expect(jsonDecode(resent['data_json'] as String)['start_time'], '13:00');
+  });
+
   test('does not retry unresolved remote conflicts automatically', () async {
     final saved = await database.saveAppointment(
       localId: null,

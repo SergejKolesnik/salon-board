@@ -215,7 +215,10 @@ class SyncService {
         await _database.saveBootstrap(await _apiClient.bootstrap());
       } else {
         await _database.applyPull(
-          await _apiClient.pull(lastSyncAt.toUtc().toIso8601String()),
+          await _apiClient.pull(
+            lastSyncAt.toUtc().toIso8601String(),
+            conflictIds: await _database.pendingAppointmentConflictIds(),
+          ),
         );
       }
 

@@ -695,16 +695,22 @@ class _SyncBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = status.isOnline ? Colors.greenAccent : Colors.orangeAccent;
+    final color = status.failedCount > 0 || !status.isOnline
+        ? Colors.orangeAccent
+        : Colors.greenAccent;
+    final hasOtherPending = status.pendingCount > status.failedCount;
+    final attention = 'Потрібно звірити: ${status.failedCount}';
     final label = status.failedCount > 0
-        ? 'Потрібна увага: ${status.failedCount} · очікує ${status.pendingCount}'
+        ? (hasOtherPending
+            ? '$attention · решта в черзі: ${status.pendingCount - status.failedCount}'
+            : attention)
         : status.pendingCount > 0
-        ? 'На телефоні збережено · очікує синхронізації: ${status.pendingCount}'
-        : status.isSyncing
-        ? 'Синхронізуємо…'
-        : status.isOnline
-        ? 'Синхронізовано'
-        : 'Офлайн · показуємо дані телефона';
+            ? 'На телефоні збережено · очікує синхронізації: ${status.pendingCount}'
+            : status.isSyncing
+                ? 'Синхронізуємо…'
+                : status.isOnline
+                    ? 'Синхронізовано'
+                    : 'Офлайн · показуємо дані телефона';
     final lastSync = status.lastSyncAt == null
         ? 'Ще не синхронізовано'
         : 'Остання синхронізація ${DateFormat('dd.MM HH:mm').format(status.lastSyncAt!.toLocal())}';

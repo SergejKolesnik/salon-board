@@ -1,7 +1,10 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
+import '../../core/db/local_database.dart';
 import '../../core/sync/sync_service.dart';
 import '../../core/sync/sync_status.dart';
 
@@ -95,14 +98,18 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
                     child: ListTile(
                       leading: const Icon(Icons.error_outline),
                       title: Text(_entityName(change['entity_type'])),
-                      subtitle: Text(
-                        '${change['error_text'] ?? 'Помилка синхронізації'}\n'
-                        '${change['remote_json'] == null ? 'Можна повторити' : 'Потрібно вирішити конфлікт у календарі'}',
-                      ),
+                      subtitle: Text(_changeDescription(change)),
                       isThreeLine: true,
+                      onTap: !status.isSyncing && _canCompare(change)
+                          ? () => _compare(change)
+                          : null,
+                      trailing: _canCompare(change)
+                          ? const Icon(Icons.chevron_right)
+                          : null,
                     ),
                   ),
-                if (_failedChanges.any((item) => item['remote_json'] == null))
+                if (_failedChanges.any((item) =>
+                    item['remote_json'] == null && !_versionConflict(item)))
                   OutlinedButton.icon(
                     onPressed: status.isSyncing
                         ? null
@@ -180,6 +187,96 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
       _failedChanges = failedChanges;
       _recentEvents = recentEvents;
     });
+  }
+
+  bool _versionConflict(Map<String, Object?> change) =>
+      change['entity_type'] == 'appointments' &&
+      change['error_text'] == LocalDatabase.appointmentVersionConflict;
+
+  bool _canCompare(Map<String, Object?> change) =>
+      change['entity_type'] == 'appointments' && change['remote_json'] != null;
+
+  String _changeDescription(Map<String, Object?> change) {
+    if (_canCompare(change)) {
+      return 'Є дві версії запису. Натисніть, щоб порівняти.';
+    }
+    if (_versionConflict(change)) {
+      return 'Чекаємо версію з сервера. Правка лишається на телефоні.';
+    }
+    if (change['remote_json'] != null) {
+      return 'Потрібно звірити версії в календарі.';
+    }
+    return '${change['error_text'] ?? 'Помилка синхронізації'}\nМожна повторити';
+  }
+
+  Future<void> _compare(Map<String, Object?> change) async {
+    final local = jsonDecode(change['data_json'] as String) as Map;
+    final cloud = jsonDecode(change['remote_json'] as String) as Map;
+    final removed = cloud['deleted_at'] != null && cloud['deleted_at'] != '';
+    String detail(Map row) {
+      String val(String key) => row[key]?.toString() ?? '';
+      return [
+        [val('appt_date'), val('start_time')]
+            .where((s) => s.isNotEmpty)
+            .join(' · '),
+        val('client_name'),
+        val('phone'),
+        val('service'),
+        switch (val('status')) {
+          'scheduled' => 'Заплановано',
+          'confirmed' => 'Підтверджено',
+          'completed' => 'Завершено',
+          'cancelled' => 'Скасовано',
+          'no_show' => 'Не прийшли',
+          _ => '',
+        },
+        if (val('duration_min').isNotEmpty) '${val('duration_min')} хв',
+        val('notes'),
+      ].where((s) => s.isNotEmpty).join('\n');
+    }
+
+    final decision = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Дві версії запису'),
+        content: SingleChildScrollView(
+          child: Text(
+            'На телефоні${change['action'] == 'delete' ? ' (видалення)' : ''}:\n${detail(local)}\n\n'
+            'На сервері:\n${removed ? 'Запис видалено' : detail(cloud)}',
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Пізніше')),
+          TextButton(
+              onPressed: () => Navigator.pop(context, 'server'),
+              child: const Text('Взяти з сервера')),
+          if (!removed)
+            FilledButton(
+                onPressed: () => Navigator.pop(context, 'local'),
+                child: Text(change['action'] == 'delete'
+                    ? 'Підтвердити видалення'
+                    : 'Залишити правку телефона')),
+        ],
+      ),
+    );
+    if (!mounted || decision == null) return;
+    final localId = change['local_id'] as String;
+    final service = widget.syncService;
+    // Check both versions inside the SQLite transaction that applies the choice.
+    final expectedRemote = change['remote_json'] as String;
+    final expectedMutation = change['mutation_id']?.toString();
+    if (decision == 'server') {
+      await service.database.useServerAppointment(localId,
+          expectedRemote: expectedRemote, expectedMutation: expectedMutation);
+    } else {
+      await service.database.keepLocalAppointment(localId,
+          expectedRemote: expectedRemote, expectedMutation: expectedMutation);
+    }
+    await service.hydrate();
+    if (decision == 'local') await service.syncNow();
+    await _reload();
   }
 
   String _entityName(Object? value) => switch (value?.toString()) {

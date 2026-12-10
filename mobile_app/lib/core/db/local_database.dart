@@ -629,17 +629,21 @@ class LocalDatabase {
     });
   }
 
-  Future<void> keepLocalAppointment(String localId) async {
+  Future<void> keepLocalAppointment(String localId,
+      {String? expectedRemote, String? expectedMutation}) async {
     final db = await database;
     await db.transaction((txn) async {
       final rows = await txn.query(
         'pending_changes',
-        columns: ['remote_json', 'data_json'],
+        columns: ['remote_json', 'data_json', 'mutation_id'],
         where: 'entity_type=? AND local_id=?',
         whereArgs: ['appointments', localId],
         limit: 1,
       );
       if (rows.isEmpty || rows.first['remote_json'] == null) return;
+      if (expectedRemote != null &&
+          (rows.first['remote_json'] != expectedRemote ||
+              rows.first['mutation_id'] != expectedMutation)) return;
       await txn.delete(
         'in_flight_changes',
         where: 'entity_type=? AND local_id=?',
@@ -670,17 +674,21 @@ class LocalDatabase {
     });
   }
 
-  Future<void> useServerAppointment(String localId) async {
+  Future<void> useServerAppointment(String localId,
+      {String? expectedRemote, String? expectedMutation}) async {
     final db = await database;
     await db.transaction((txn) async {
       final rows = await txn.query(
         'pending_changes',
-        columns: ['remote_json'],
+        columns: ['remote_json', 'mutation_id'],
         where: 'entity_type=? AND local_id=?',
         whereArgs: ['appointments', localId],
         limit: 1,
       );
       if (rows.isEmpty || rows.first['remote_json'] == null) return;
+      if (expectedRemote != null &&
+          (rows.first['remote_json'] != expectedRemote ||
+              rows.first['mutation_id'] != expectedMutation)) return;
       await txn.delete(
         'in_flight_changes',
         where: 'entity_type=? AND local_id=?',
@@ -838,6 +846,18 @@ class LocalDatabase {
     );
   }
 
+  static const appointmentVersionConflict = 'Запис змінено на іншому пристрої';
+
+  Future<List<int>> pendingAppointmentConflictIds() async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      "SELECT DISTINCT server_id FROM pending_changes WHERE entity_type='appointments' "
+      "AND error_text=? AND remote_json IS NULL AND server_id>0 ORDER BY server_id LIMIT 20",
+      [appointmentVersionConflict],
+    );
+    return rows.map((row) => row['server_id'] as int).toList();
+  }
+
   /// Requeues failed changes that do not need an explicit conflict decision.
   Future<int> retryFailedChanges() async {
     final db = await database;
@@ -846,7 +866,9 @@ class LocalDatabase {
         {
           'error_text': null,
         },
-        where: "COALESCE(error_text, '') <> '' AND remote_json IS NULL");
+        where: "COALESCE(error_text, '') <> '' AND remote_json IS NULL "
+            "AND NOT (entity_type='appointments' AND error_text=?)",
+        whereArgs: [appointmentVersionConflict]);
   }
 
   /// Stores one local sync event; diagnostics must never block a sync operation.
@@ -1441,11 +1463,13 @@ class LocalDatabase {
       final pending = await db.query(
         'pending_changes',
         columns: ['id', 'mutation_id', 'base_version'],
-        where: 'entity_type=? AND local_id=?',
-        whereArgs: [type, localId],
-        limit: 1,
+        where:
+            "entity_type=? AND (local_id=? OR (?='appointments' AND server_id=?))",
+        whereArgs: [type, localId, type, serverId],
+        limit: 2,
       );
       if (pending.isNotEmpty) {
+        if (pending.length != 1) continue;
         final remoteVersion = _asInt(row['version']) ?? 0;
         final baseVersion = _asInt(pending.first['base_version']) ?? 0;
         final mutationId = pending.first['mutation_id']?.toString() ?? '';
@@ -1457,8 +1481,8 @@ class LocalDatabase {
               'error_text': 'Запис змінено на іншому пристрої',
               'remote_json': jsonEncode(row),
             },
-            where: 'entity_type=? AND local_id=?',
-            whereArgs: [type, localId],
+            where: 'id=?',
+            whereArgs: [pending.first['id']],
           );
         }
         continue;

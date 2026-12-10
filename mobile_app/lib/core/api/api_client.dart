@@ -82,10 +82,14 @@ class ApiClient {
     return response.data ?? <String, dynamic>{};
   }
 
-  Future<Map<String, dynamic>> pull(String since) async {
+  Future<Map<String, dynamic>> pull(String since,
+      {List<int> conflictIds = const []}) async {
     final response = await _dio.get<Map<String, dynamic>>(
       '/api/sync/pull',
-      queryParameters: {'since': since},
+      queryParameters: {
+        'since': since,
+        if (conflictIds.isNotEmpty) 'conflict_ids': conflictIds.join(',')
+      },
       options: Options(receiveTimeout: _syncReceiveTimeout),
     );
     return response.data ?? <String, dynamic>{};
