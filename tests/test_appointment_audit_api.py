@@ -87,6 +87,19 @@ class AppointmentAuditApiTests(TestCase):
         self.assertIn("no-store", response.headers["cache-control"])
         return response.json()
 
+    def test_conflicted_appointment_can_be_pulled_past_cursor_without_crossing_scope(self):
+        own = self.web_create()
+        other_master = self.admin.post("/api/masters", json={"name": "Інший профіль"}).json()["id"]
+        other = self.web_create(start_time="11:00", master_id=other_master)
+        since = "2031-01-01T00:00:00Z"
+        self.assertEqual(self.master.get("/api/sync/pull", params={"since": since}).json()["changes"]["appointments"], [])
+        opts = {"since": since, "conflict_ids": f"{own['id']},{other['id']}"}
+        res = self.master.get("/api/sync/pull", params=opts)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual([a["id"] for a in res.json()["changes"]["appointments"]], [own["id"]])
+        self.assertEqual(self.visitor.get("/api/sync/pull", params=opts).status_code, 401)
+        self.assertEqual(self.master.get("/api/sync/pull", params={"since": since, "conflict_ids": "0,1"}).status_code, 400)
+
     def test_journal_is_admin_only_with_pagination_and_no_private_payload(self):
         row = self.web_create()
         appointment_id = row["id"]

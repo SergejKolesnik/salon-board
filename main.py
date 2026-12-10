@@ -1213,7 +1213,7 @@ def sync_bootstrap(sess=Depends(require_auth)):
     }
 
 @app.get("/api/sync/pull", response_model=SyncPullResponse)
-def sync_pull(since: str, sess=Depends(require_auth)):
+def sync_pull(since: str, sess=Depends(require_auth), conflict_ids: str = ""):
     since_db = normalize_sync_since(since)
     master_id = sync_visible_master_id(sess)
     # DB timestamps are second-precision. Inclusive comparison safely replays
@@ -1221,11 +1221,24 @@ def sync_pull(since: str, sess=Depends(require_auth)):
     changed = "(updated_at >= ? OR deleted_at >= ?)"
     params = [since_db, since_db]
     where_changed = f"WHERE {changed}"
+    # Include current versions of already-known conflicted appointments even
+    # after their update has passed the incremental sync cursor.
+    requested_ids = []
+    if conflict_ids:
+        if len(conflict_ids) > 399 or not re.fullmatch(r"[0-9]{1,18}(,[0-9]{1,18}){0,19}", conflict_ids):
+            raise HTTPException(400, "Invalid conflict ids")
+        requested_ids = list(dict.fromkeys(map(int, conflict_ids.split(","))))
+        if any(item <= 0 for item in requested_ids):
+            raise HTTPException(400, "Invalid conflict ids")
+    appointment_filter = changed
+    if requested_ids:
+        slots = ",".join("?" for _ in requested_ids)
+        appointment_filter = f"({changed} OR id IN ({slots}))"
     return {
         "server_time": server_time_value(),
         "changes": {
             "clients": sync_clients(where_changed, params),
-            "appointments": sync_appointments(changed, params, master_id),
+            "appointments": sync_appointments(appointment_filter, params + requested_ids, master_id),
             "breaks": sync_breaks(changed, params, master_id),
             "services": sync_services(where_changed, params),
             "masters": sync_masters(where_changed, params),
