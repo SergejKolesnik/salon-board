@@ -20,7 +20,9 @@ extension PhoneSnapshot on LocalDatabase {
         'created': DateTime.now().toUtc().toIso8601String(),
         'version': (await txn.rawQuery('PRAGMA user_version')).single.values.first,
         'schema': await txn.rawQuery(
-          "SELECT sql FROM sqlite_master WHERE type IN ('table','index') AND sql IS NOT NULL AND tbl_name NOT LIKE 'sqlite_%' ORDER BY type DESC"),
+          "SELECT sql FROM sqlite_master WHERE type IN ('table','index') "
+          "AND sql IS NOT NULL AND tbl_name IN (${List.filled(tables.length, '?').join(',')}) "
+          "ORDER BY type DESC", tables.keys.toList()),
         'tables': tables,
       };
     });
@@ -74,7 +76,8 @@ String comparePhone(Map snapshot, Map remote) {
         missing++;
         continue;
       }
-      if (group == 'clients') links[id] = other['id'].toString();
+      final matched = other;
+      if (group == 'clients') links[id] = matched['id'].toString();
       String value(Map row, String field) {
         final raw = row[field];
         if (field == 'phone') return _phone(raw);
@@ -83,7 +86,7 @@ String comparePhone(Map snapshot, Map remote) {
         return (raw ?? '').toString().trim();
       }
       if ([...fields[group]!,if (!provisional) ...['version','uuid']]
-          .any((key) => value(local,key) != value(other!,key))) changed++;
+          .any((key) => value(local,key) != value(matched,key))) changed++;
     }
     summary.add('${names[group]} — $missing / ${remaining.length} / $changed');
   }
