@@ -148,6 +148,10 @@ def configure_activity() -> None:
     if not package_match:
         raise RuntimeError("Could not determine generated Android package name")
     package_name = package_match.group(1)
+    template = Path(__file__).with_name("PhoneBackup.kt").read_text(encoding="utf-8")
+    path.with_name("PhoneBackup.kt").write_text(
+        template.replace("PACKAGE_NAME", package_name), encoding="utf-8"
+    )
     path.write_text(
         f'''package {package_name}
 
@@ -160,6 +164,14 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {{
+    private val backup = PhoneBackup(this)
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {{
+        if (!backup.handle(requestCode, resultCode, data)) {{
+            super.onActivityResult(requestCode, resultCode, data)
+        }}
+    }}
+
     private val updateChannel = "salon_board/updates"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
@@ -167,6 +179,7 @@ class MainActivity : FlutterActivity() {{
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, updateChannel)
             .setMethodCallHandler {{ call, result ->
                 when (call.method) {{
+                    "exportBackup" -> backup.start(call, result)
                     "canInstallPackages" -> result.success(
                         Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()
                     )
