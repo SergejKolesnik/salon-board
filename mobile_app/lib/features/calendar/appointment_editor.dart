@@ -110,7 +110,7 @@ class _AppointmentEditorState extends State<AppointmentEditor> {
     _phoneController = TextEditingController(text: item?.phone ?? '');
     _serviceController = TextEditingController(text: item?.service ?? '');
     _durationController = TextEditingController(
-      text: (item?.durationMin ?? 60).toString(),
+      text: item?.durationMin.toString(),
     );
     _notesController = TextEditingController(text: item?.notes ?? '');
     _loadReferences();
@@ -136,20 +136,7 @@ class _AppointmentEditorState extends State<AppointmentEditor> {
       _services = values[0] as List<ServiceOption>;
       _clients = values[1] as List<ClientOption>;
       _loadingReferences = false;
-      if (_selectedServices.isEmpty &&
-          widget.appointment == null &&
-          _services.isNotEmpty) {
-        _selectedServices.add(_services.first.id);
-        _updateDurationFromServices();
-      }
     });
-  }
-
-  void _updateDurationFromServices() {
-    final total = _services
-        .where((service) => _selectedServices.contains(service.id))
-        .fold<int>(0, (sum, service) => sum + service.durationMin);
-    if (total > 0) _durationController.text = total.toString();
   }
 
   Future<void> _chooseDate() async {
@@ -342,8 +329,7 @@ class _AppointmentEditorState extends State<AppointmentEditor> {
                     spacing: 8,
                     children: _services
                         .map((service) => FilterChip(
-                              label: Text(
-                                  '${service.name} · ${service.durationMin} хв'),
+                              label: Text(service.name),
                               selected: _selectedServices.contains(service.id),
                               onSelected: (selected) {
                                 setState(() {
@@ -352,7 +338,6 @@ class _AppointmentEditorState extends State<AppointmentEditor> {
                                   } else {
                                     _selectedServices.remove(service.id);
                                   }
-                                  _updateDurationFromServices();
                                 });
                               },
                             ))
