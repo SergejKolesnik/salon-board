@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../../core/db/phone_snapshot.dart';
 import 'package:intl/intl.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -25,6 +27,63 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
   int _breaksCount = 0;
   int _pendingCount = 0;
   int _failedCount = 0;
+  bool _busy = false;
+  String _result = '';
+
+  Future<void> _protect({required bool exportCopy}) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _result = '';
+    });
+    try {
+      if (!exportCopy) {
+        _result = await widget.syncService.checkMirror();
+        await _reload();
+        return;
+      }
+      final form = GlobalKey<FormState>();
+      var password = '';
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const Text('Зашифрована копія'),
+          content: SingleChildScrollView(child: Form(key:form,child:Column(
+            mainAxisSize: MainAxisSize.min,
+            children:[
+              const Text('Збережіть пароль окремо. Без нього копію не відновити. Виберіть приватну папку поза телефоном.'),
+              TextFormField(obscureText:true, autocorrect:false, enableSuggestions:false,
+                decoration:const InputDecoration(labelText:'Пароль від 12 символів'),
+                onChanged:(v)=>password=v,
+                validator:(v)=>password.trim().length < 12 ? 'Мінімум 12 символів' : null),
+              TextFormField(obscureText:true, autocorrect:false, enableSuggestions:false,
+                decoration:const InputDecoration(labelText:'Повторіть пароль'),
+                validator:(v)=>v != password ? 'Паролі різні' : null),
+            ],
+          ))),
+          actions:[
+            TextButton(onPressed:()=>Navigator.pop(dialog,false),child:const Text('Скасувати')),
+            FilledButton(onPressed:(){
+              if (form.currentState!.validate()) Navigator.pop(dialog,true);
+            },child:const Text('Вибрати папку')),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+      final snapshot = await widget.syncService.database.capturePhone();
+      final outcome = await const MethodChannel('salon_board/updates').invokeMethod<String>(
+        'exportBackup',{'password':password,'data':utf8.encode(jsonEncode(snapshot))});
+      _result = switch(outcome) {
+        'verified' => 'Файл копії збережено та прочитано повторно',
+        'cancelled' => 'Збереження скасовано',
+        _ => 'Копію не підтверджено. Спробуйте іншу папку',
+      };
+    } catch (_) {
+      _result = 'Не вдалося завершити операцію. Дані телефона не змінено';
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
   List<Map<String, Object?>> _failedChanges = const [];
   List<Map<String, Object?>> _recentEvents = const [];
 
@@ -61,6 +120,12 @@ class _SyncDiagnosticsScreenState extends State<SyncDiagnosticsScreen> {
               ),
               _DiagnosticTile(label: 'Остання синхронізація', value: lastSync),
               _DiagnosticTile(label: 'Версія застосунку', value: _appVersion),
+              OutlinedButton(onPressed:_busy || status.isSyncing ? null : ()=>_protect(exportCopy:false),
+                  child:const Text('Звірити телефон із хмарою')),
+              OutlinedButton(onPressed:_busy ? null : ()=>_protect(exportCopy:true),
+                  child:const Text('Зберегти копію телефона')),
+              if (_busy) const LinearProgressIndicator(),
+              if (_result.isNotEmpty) Text(_result),
               _DiagnosticTile(
                 label: 'Розмір локальної бази',
                 value: _formatBytes(_dbSizeBytes),

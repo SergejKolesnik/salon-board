@@ -8,6 +8,7 @@ import '../../features/calendar/calendar_models.dart';
 import '../../features/calendar/weekly_appointment_dates.dart';
 import '../api/api_client.dart';
 import '../db/local_database.dart';
+import '../db/phone_snapshot.dart';
 import 'sync_status.dart';
 
 /// Coordinates local-first writes, durable retries, and server reconciliation.
@@ -35,6 +36,43 @@ class SyncService {
 
   LocalDatabase get database => _database;
 
+  bool _checking = false;
+  DateTime? _lastAttempt;
+
+  /// Compare a separate server snapshot without importing it or advancing sync.
+  Future<String> checkMirror({bool automatic = false}) async {
+    if (_checking) return 'Звірка вже триває';
+    _checking = true;
+    try {
+      if (await _database.isReplicaPhone()) return 'Додатковий телефон';
+      final now = DateTime.now().toUtc();
+      final previous = DateTime.tryParse(await _database.getMeta('mirror_checked') ?? '');
+      if (automatic && ((previous != null && now.difference(previous).inHours < 24) ||
+          (_lastAttempt != null && now.difference(_lastAttempt!).inMinutes < 30))) return '';
+      if (await _database.pendingCount() != 0) return 'Спочатку завершіть відправлення змін';
+      _lastAttempt = now;
+      final revision = status.value.syncRevision;
+      final remote = await _apiClient.bootstrap();
+      final snapshot = await _database.capturePhone();
+      final tables = snapshot['tables'] as Map;
+      if ((tables['pending_changes'] as List).isNotEmpty ||
+          (tables['in_flight_changes'] as List).isNotEmpty ||
+          status.value.syncRevision != revision || status.value.isSyncing) {
+        return 'Дані змінилися під час звірки. Повторіть пізніше';
+      }
+      final report = comparePhone(snapshot,remote);
+      await _database.recordSyncEvent(eventType:'mirror',description:report);
+      await _database.setMeta('mirror_checked',now.toIso8601String());
+      return report;
+    } catch (_) {
+      const message = 'Звірку не завершено. Повторіть пізніше';
+      await _database.recordSyncEvent(eventType:'mirror_error',description:message);
+      return message;
+    } finally {
+      _checking = false;
+    }
+  }
+
   Future<void> hydrate() async {
     final lastSyncAt = await _database.loadLastSyncAt();
     final pendingCount = await _database.pendingCount();
@@ -43,7 +81,7 @@ class SyncService {
       lastSyncAt: lastSyncAt,
       pendingCount: pendingCount,
       failedCount: failedCount,
-      clearLastSyncAt: true,
+      clearLastSyncAt: lastSyncAt == null,
     );
   }
 
@@ -173,6 +211,10 @@ class SyncService {
       _syncAgain = false;
       await _runSync();
     } while (_syncAgain && status.value.isOnline && _retryTimer == null);
+    if (status.value.isOnline && status.value.error == null &&
+        status.value.pendingCount == 0 && !_syncAgain) {
+      unawaited(checkMirror(automatic: true).then<void>((_) {}, onError: (Object _) {}));
+    }
   }
 
   /// Retries server-rejected changes that do not have an unresolved conflict.
